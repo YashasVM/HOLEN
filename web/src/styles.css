@@ -532,6 +532,51 @@ img, video { display: block; max-width: 100%; }
 .progress-fill.done { background: var(--green); }
 .progress-fill.error { background: var(--red); }
 
+.yt-feature-bar {
+  margin-top: 14px;
+  padding: 11px 14px;
+  border: 2px solid var(--ink);
+  background: var(--bg);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.yt-mock-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.yt-mock-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #e7e1d2;
+  border: 1.5px solid color-mix(in srgb, var(--ink) 30%, transparent);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.yt-mock-holen {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  background: var(--red);
+  color: var(--surface);
+  border: 2px solid var(--ink);
+  box-shadow: 2px 2px 0 var(--ink);
+  font-size: 11px;
+  font-weight: 900;
+  letter-spacing: 0.05em;
+}
+
 .footer {
   margin-top: 28px;
   padding-top: 16px;

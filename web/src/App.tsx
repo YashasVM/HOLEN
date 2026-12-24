@@ -530,22 +530,15 @@ export default function App() {
             </button>
           </form>
 
-          <div style={{ marginTop: "9px", fontSize: "12px", color: "var(--muted)", fontWeight: 600 }}>
-            Or click the red{" "}
-            <span
-              style={{
-                display: "inline-block",
-                padding: "0 6px",
-                background: "var(--red)",
-                color: "var(--surface)",
-                border: "1.5px solid var(--ink)",
-                fontWeight: 900,
-                fontSize: "11px",
-              }}
-            >
-              ▼ HOLEN
-            </span>{" "}
-            button directly under any YouTube video.
+          <div className="yt-feature-bar">
+            <span>
+              <strong>Direct YouTube button:</strong> Skip copy-pasting — click it right under any video.
+            </span>
+            <span className="yt-mock-actions" aria-hidden="true">
+              <span className="yt-mock-pill">👍 Like</span>
+              <span className="yt-mock-pill">↗ Share</span>
+              <span className="yt-mock-holen">▼ HOLEN</span>
+            </span>
           </div>
 
           {errorMsg && (
@@ -563,9 +556,20 @@ export default function App() {
           <div className="setup-head">
             <h1>2-click setup (no Developer Mode)</h1>
             <p>
-              HOLEN runs directly in your browser with zero server—and adds a direct{" "}
-              <strong>▼ HOLEN</strong> button right underneath every YouTube video.
+              HOLEN runs directly in your browser with zero server—and puts a direct{" "}
+              <strong>▼ HOLEN</strong> download button right underneath every YouTube video.
             </p>
+          </div>
+
+          <div className="yt-feature-bar" style={{ marginTop: 0, marginBottom: "14px" }}>
+            <span>
+              <strong>Direct YouTube button included</strong> (no copy-pasting needed)
+            </span>
+            <span className="yt-mock-actions" aria-hidden="true">
+              <span className="yt-mock-pill">👍 Like</span>
+              <span className="yt-mock-pill">↗ Share</span>
+              <span className="yt-mock-holen">▼ HOLEN</span>
+            </span>
           </div>
 
           <ol className="steps">
