@@ -391,6 +391,28 @@ export default function App() {
     return () => clearTimeout(t);
   }, [isEmbed, bridge.connected]);
 
+  // Stream live job progress to the parent YouTube page for the bottom-right progress bar
+  useEffect(() => {
+    if (!isEmbed || window.parent === window) return;
+    const latest = jobs[0];
+    if (!latest) return;
+    window.parent.postMessage(
+      {
+        source: "holen-embed",
+        type: "JOB_PROGRESS",
+        job: {
+          id: latest.id,
+          title: latest.title,
+          formatLabel: latest.formatLabel,
+          status: latest.status,
+          progress: latest.progress,
+          detail: latest.detail,
+        },
+      },
+      "*"
+    );
+  }, [isEmbed, jobs]);
+
   // Compact inline popup mode (?embed=1) rendered directly inside YouTube!
   if (isEmbed) {
     const incomingUrl = new URLSearchParams(window.location.search).get("url") || "";
@@ -459,7 +481,7 @@ export default function App() {
                   <span>{SIMPLE_LABELS[opt.id]}</span>
                   <span className="embed-fmt-right">
                     {opt.estimatedBytes && <span className="embed-size-tag">{fmtBytes(opt.estimatedBytes)}</span>}
-                    <Download size={14} />
+                    <Download size={18} />
                   </span>
                 </button>
               ))}
