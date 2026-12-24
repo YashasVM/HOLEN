@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         HOLEN — Fast Browser Downloader Bridge
 // @namespace    https://github.com/YashasVM/HOLEN
-// @version      1.1.0
+// @version      1.2.0
 // @updateURL    https://holen.yash0.in/holen-bridge.user.js
 // @downloadURL  https://holen.yash0.in/holen-bridge.user.js
-// @description  100% serverless, on-device YouTube downloader bridge + inline YouTube popup for HOLEN.
+// @description  100% serverless, on-device YouTube downloader bridge + centered inline YouTube popup for HOLEN.
 // @author       YashasVM
 // @match        https://*/*
 // @match        http://localhost/*
@@ -26,7 +26,7 @@
 (function () {
   "use strict";
 
-  const VERSION = "1.1.0";
+  const VERSION = "1.2.0";
   const DEFAULT_ORIGIN = "https://holen.yash0.in";
   const pageWin = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
   const ALLOWED_HOST_PATTERNS = [
@@ -76,7 +76,7 @@
     }
   }
 
-  /* ── Part 1: HOLEN Web App Bridge (works in full tab AND inline YouTube iframe!) ── */
+  /* ── Part 1: HOLEN Web App Bridge (works in full tab AND inline YouTube iframe) ── */
   function isHolenPage() {
     const meta = document.querySelector('meta[name="holen-app"]');
     return meta && meta.getAttribute("content") === "serverless-v1";
@@ -99,7 +99,6 @@
     if (!isHolenPage()) return;
 
     try {
-      // Only update saved origin when opened directly (top frame)
       if (window.top === window.self) {
         GM_setValue("holenOrigin", window.location.origin);
       }
@@ -209,13 +208,16 @@
     });
   }
 
-  /* ── Part 2: YouTube Inline "▼ HOLEN" Button + Floating Popup (NO redirect!) ── */
+  /* ── Part 2: YouTube Centered Modal + Minimize-to-Pill (keeps downloads alive!) ── */
   function activateYouTubeInlinePopup() {
     if (window.top !== window.self) return;
     if (!/(^|\.)youtube\.com$/i.test(window.location.hostname)) return;
 
     const BTN_ID = "holen-yt-download-btn";
     const POPUP_ID = "holen-yt-inline-popup";
+    const BACKDROP_ID = "holen-yt-backdrop";
+
+    let isMinimized = false;
 
     function getHolenOrigin() {
       try {
@@ -226,36 +228,89 @@
     }
 
     function closePopup() {
-      const existing = document.getElementById(POPUP_ID);
-      if (existing) existing.remove();
+      isMinimized = false;
+      document.getElementById(POPUP_ID)?.remove();
+      document.getElementById(BACKDROP_ID)?.remove();
     }
 
-    function togglePopup() {
+    function applyPopupLayout(panel, backdrop, frame, minBtn, titleEl) {
+      if (isMinimized) {
+        backdrop.style.display = "none";
+        Object.assign(panel.style, {
+          top: "auto",
+          left: "auto",
+          right: "20px",
+          bottom: "20px",
+          transform: "none",
+          width: "260px",
+          height: "46px",
+          boxShadow: "4px 4px 0 #1a1714",
+        });
+        frame.style.display = "none";
+        minBtn.textContent = "▢";
+        minBtn.title = "Restore HOLEN";
+        titleEl.textContent = "▼ HOLEN (minimized)";
+      } else {
+        backdrop.style.display = "block";
+        Object.assign(panel.style, {
+          top: "50%",
+          left: "50%",
+          right: "auto",
+          bottom: "auto",
+          transform: "translate(-50%, -50%)",
+          width: "520px",
+          height: "580px",
+          boxShadow: "8px 8px 0 #1a1714",
+        });
+        frame.style.display = "block";
+        minBtn.textContent = "—";
+        minBtn.title = "Minimize (downloads keep running)";
+        titleEl.textContent = "▼ HOLEN · PICK QUALITY";
+      }
+    }
+
+    function openOrRestorePopup() {
       const existing = document.getElementById(POPUP_ID);
       if (existing) {
-        existing.remove();
+        if (isMinimized) {
+          isMinimized = false;
+          const backdrop = document.getElementById(BACKDROP_ID);
+          const frame = existing.querySelector("iframe");
+          const minBtn = existing.querySelector("[data-holen-min]");
+          const titleEl = existing.querySelector("[data-holen-title]");
+          if (backdrop && frame && minBtn && titleEl) {
+            applyPopupLayout(existing, backdrop, frame, minBtn, titleEl);
+          }
+        } else {
+          closePopup();
+        }
         return;
       }
 
+      isMinimized = false;
       const origin = getHolenOrigin();
       const target = new URL(origin);
       target.searchParams.set("embed", "1");
       target.searchParams.set("url", window.location.href);
 
+      const backdrop = document.createElement("div");
+      backdrop.id = BACKDROP_ID;
+      Object.assign(backdrop.style, {
+        position: "fixed",
+        inset: "0",
+        background: "rgba(15, 13, 11, 0.58)",
+        zIndex: "2147483646",
+      });
+
       const panel = document.createElement("div");
       panel.id = POPUP_ID;
       Object.assign(panel.style, {
         position: "fixed",
-        right: "20px",
-        bottom: "20px",
-        width: "372px",
-        maxWidth: "calc(100vw - 28px)",
-        height: "410px",
-        maxHeight: "calc(100vh - 40px)",
+        maxWidth: "calc(100vw - 32px)",
+        maxHeight: "calc(100vh - 48px)",
         zIndex: "2147483647",
         background: "#f5efe0",
         border: "3px solid #1a1714",
-        boxShadow: "6px 6px 0 #1a1714",
         display: "flex",
         flexDirection: "column",
         overflow: "hidden",
@@ -266,7 +321,7 @@
         display: "flex",
         alignItems: "center",
         justifyContent: "space-between",
-        padding: "8px 12px",
+        padding: "10px 14px",
         background: "#1a1714",
         color: "#fffbf0",
         fontFamily: "system-ui, -apple-system, sans-serif",
@@ -274,10 +329,30 @@
         fontWeight: "900",
         letterSpacing: "0.06em",
         flexShrink: "0",
+        userSelect: "none",
       });
 
-      const title = document.createElement("span");
-      title.textContent = "▼ HOLEN · PICK QUALITY";
+      const titleEl = document.createElement("span");
+      titleEl.setAttribute("data-holen-title", "1");
+      titleEl.style.cursor = "pointer";
+
+      const controls = document.createElement("div");
+      Object.assign(controls.style, { display: "flex", alignItems: "center", gap: "8px" });
+
+      const minBtn = document.createElement("button");
+      minBtn.type = "button";
+      minBtn.setAttribute("data-holen-min", "1");
+      Object.assign(minBtn.style, {
+        background: "#f0bc1e",
+        color: "#1a1714",
+        border: "1.5px solid #fffbf0",
+        width: "26px",
+        height: "26px",
+        fontSize: "14px",
+        fontWeight: "900",
+        cursor: "pointer",
+        lineHeight: "1",
+      });
 
       const closeBtn = document.createElement("button");
       closeBtn.type = "button";
@@ -287,17 +362,13 @@
         background: "#d42b20",
         color: "#fffbf0",
         border: "1.5px solid #fffbf0",
-        width: "24px",
-        height: "24px",
+        width: "26px",
+        height: "26px",
         fontSize: "13px",
         fontWeight: "900",
         cursor: "pointer",
         lineHeight: "1",
       });
-      closeBtn.addEventListener("click", closePopup);
-
-      bar.appendChild(title);
-      bar.appendChild(closeBtn);
 
       const frame = document.createElement("iframe");
       frame.src = target.toString();
@@ -309,12 +380,39 @@
         background: "#f5efe0",
       });
 
+      const toggleMinimize = () => {
+        isMinimized = !isMinimized;
+        applyPopupLayout(panel, backdrop, frame, minBtn, titleEl);
+      };
+
+      minBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleMinimize();
+      });
+      titleEl.addEventListener("click", () => {
+        if (isMinimized) toggleMinimize();
+      });
+      // Clicking dark backdrop minimizes instead of killing active downloads
+      backdrop.addEventListener("click", () => {
+        if (!isMinimized) toggleMinimize();
+      });
+      closeBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        closePopup();
+      });
+
+      controls.appendChild(minBtn);
+      controls.appendChild(closeBtn);
+      bar.appendChild(titleEl);
+      bar.appendChild(controls);
       panel.appendChild(bar);
       panel.appendChild(frame);
+
+      applyPopupLayout(panel, backdrop, frame, minBtn, titleEl);
+      document.body.appendChild(backdrop);
       document.body.appendChild(panel);
     }
 
-    // Allow iframe inside popup to request close
     pageWin.addEventListener("message", (event) => {
       if (event.data && event.data.source === "holen-embed" && event.data.type === "CLOSE") {
         closePopup();
@@ -349,7 +447,7 @@
       btn.addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();
-        togglePopup();
+        openOrRestorePopup();
       });
       return btn;
     }
