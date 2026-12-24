@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         HOLEN — Fast Browser Downloader Bridge
 // @namespace    https://github.com/YashasVM/HOLEN
-// @version      1.3.0
+// @version      1.4.0
 // @updateURL    https://holen.yash0.in/holen-bridge.user.js
 // @downloadURL  https://holen.yash0.in/holen-bridge.user.js
-// @description  100% serverless, on-device YouTube downloader bridge + resizable inline YouTube popup & progress toast for HOLEN.
+// @description  100% serverless, on-device YouTube downloader bridge + resizable inline YouTube popup, dark sync & live progress toast.
 // @author       YashasVM
 // @match        https://*/*
 // @match        http://localhost/*
@@ -26,7 +26,7 @@
 (function () {
   "use strict";
 
-  const VERSION = "1.3.0";
+  const VERSION = "1.4.0";
   const DEFAULT_ORIGIN = "https://holen.yash0.in";
   const pageWin = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
   const ALLOWED_HOST_PATTERNS = [
@@ -102,9 +102,7 @@
       if (window.top === window.self) {
         GM_setValue("holenOrigin", window.location.origin);
       }
-    } catch {
-      // Ignore storage errors
-    }
+    } catch {}
 
     announceReady();
 
@@ -208,7 +206,7 @@
     });
   }
 
-  /* ── Part 2: YouTube Centered Resizable Modal + Bottom-Right Progress Toast ── */
+  /* ── Part 2: YouTube Centered Resizable Modal + Auto-Dark + Live Bottom-Right Progress Toast ── */
   function activateYouTubeInlinePopup() {
     if (window.top !== window.self) return;
     if (!/(^|\.)youtube\.com$/i.test(window.location.hostname)) return;
@@ -221,6 +219,7 @@
     let isDownloadActive = false;
     let isModalVisible = false;
     let currentVideoUrl = "";
+    let activeJobId = "";
 
     function getHolenOrigin() {
       try {
@@ -228,6 +227,27 @@
       } catch {
         return DEFAULT_ORIGIN;
       }
+    }
+
+    function getSavedSize() {
+      try {
+        const raw = GM_getValue("holenModalSize", "");
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed.w >= 400 && parsed.h >= 420) return parsed;
+        }
+      } catch {}
+      return { w: 600, h: 660 };
+    }
+
+    function saveSize(w, h) {
+      try {
+        GM_setValue("holenModalSize", JSON.stringify({ w: Math.round(w), h: Math.round(h) }));
+      } catch {}
+    }
+
+    function isYouTubeDark() {
+      return document.documentElement.hasAttribute("dark");
     }
 
     function destroyModal() {
@@ -244,10 +264,19 @@
         destroyModal();
         return;
       }
-      // Keep iframe alive offscreen while download finishes (tracked by bottom-right progress bar!)
       isModalVisible = false;
       if (backdrop) backdrop.style.display = "none";
       if (panel) panel.style.display = "none";
+    }
+
+    function cancelActiveJob() {
+      const frame = document.querySelector(`#${POPUP_ID} iframe`);
+      try {
+        frame?.contentWindow?.postMessage(
+          { source: "holen-host", type: "CANCEL_JOB", id: activeJobId },
+          "*"
+        );
+      } catch {}
     }
 
     function showModal() {
@@ -264,13 +293,16 @@
       currentVideoUrl = window.location.href;
       isModalVisible = true;
 
+      const dark = isYouTubeDark();
       const origin = getHolenOrigin();
       const target = new URL(origin);
       target.searchParams.set("embed", "1");
       target.searchParams.set("url", currentVideoUrl);
+      target.searchParams.set("theme", dark ? "dark" : "light");
 
-      const initW = Math.min(600, window.innerWidth - 32);
-      const initH = Math.min(660, window.innerHeight - 48);
+      const saved = getSavedSize();
+      const initW = Math.min(saved.w, window.innerWidth - 32);
+      const initH = Math.min(saved.h, window.innerHeight - 48);
       const initLeft = Math.max(16, Math.round((window.innerWidth - initW) / 2));
       const initTop = Math.max(20, Math.round((window.innerHeight - initH) / 2));
 
@@ -279,7 +311,7 @@
       Object.assign(backdropEl.style, {
         position: "fixed",
         inset: "0",
-        background: "rgba(15, 13, 11, 0.58)",
+        background: "rgba(10, 9, 12, 0.62)",
         zIndex: "2147483644",
       });
       backdropEl.addEventListener("click", hideModal);
@@ -297,9 +329,9 @@
         maxWidth: "calc(100vw - 24px)",
         maxHeight: "calc(100vh - 24px)",
         zIndex: "2147483645",
-        background: "#f5efe0",
-        border: "3px solid #1a1714",
-        boxShadow: "8px 8px 0 #1a1714",
+        background: dark ? "#111014" : "#f5efe0",
+        border: `3px solid ${dark ? "#f5efe0" : "#1a1714"}`,
+        boxShadow: dark ? "8px 8px 0 #000000" : "8px 8px 0 #1a1714",
         display: "flex",
         flexDirection: "column",
         overflow: "hidden",
@@ -320,6 +352,7 @@
         flexShrink: "0",
         userSelect: "none",
         cursor: "grab",
+        borderBottom: dark ? "2px solid #f5efe0" : "none",
       });
 
       const titleEl = document.createElement("span");
@@ -328,7 +361,7 @@
       const closeBtn = document.createElement("button");
       closeBtn.type = "button";
       closeBtn.textContent = "✕";
-      closeBtn.title = "Close HOLEN";
+      closeBtn.title = "Close (Esc)";
       Object.assign(closeBtn.style, {
         background: "#d42b20",
         color: "#fffbf0",
@@ -355,10 +388,10 @@
         width: "100%",
         flex: "1",
         border: "none",
-        background: "#f5efe0",
+        background: dark ? "#111014" : "#f5efe0",
       });
 
-      // Smooth bottom-right resize handle (works cleanly over iframes)
+      const gripColor = dark ? "#f5efe0" : "#1a1714";
       const grip = document.createElement("div");
       grip.title = "Drag to resize";
       Object.assign(grip.style, {
@@ -368,11 +401,10 @@
         width: "22px",
         height: "22px",
         cursor: "nwse-resize",
-        background: "linear-gradient(135deg, transparent 48%, #1a1714 48%, #1a1714 60%, transparent 60%, transparent 74%, #1a1714 74%, #1a1714 86%, transparent 86%)",
+        background: `linear-gradient(135deg, transparent 48%, ${gripColor} 48%, ${gripColor} 60%, transparent 60%, transparent 74%, ${gripColor} 74%, ${gripColor} 86%, transparent 86%)`,
         zIndex: "5",
       });
 
-      // Drag-to-move via top bar
       bar.addEventListener("pointerdown", (e) => {
         if (e.target === closeBtn) return;
         e.preventDefault();
@@ -382,10 +414,8 @@
         const startY = e.clientY;
         const rect = panel.getBoundingClientRect();
         const onMove = (ev) => {
-          const nextL = Math.max(8, Math.min(window.innerWidth - 100, rect.left + (ev.clientX - startX)));
-          const nextT = Math.max(8, Math.min(window.innerHeight - 60, rect.top + (ev.clientY - startY)));
-          panel.style.left = `${nextL}px`;
-          panel.style.top = `${nextT}px`;
+          panel.style.left = `${Math.max(8, Math.min(window.innerWidth - 100, rect.left + (ev.clientX - startX)))}px`;
+          panel.style.top = `${Math.max(8, Math.min(window.innerHeight - 60, rect.top + (ev.clientY - startY)))}px`;
         };
         const onUp = () => {
           bar.style.cursor = "grab";
@@ -397,7 +427,6 @@
         window.addEventListener("pointerup", onUp);
       });
 
-      // Drag-to-resize via bottom-right corner grip
       grip.addEventListener("pointerdown", (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -405,14 +434,17 @@
         const startX = e.clientX;
         const startY = e.clientY;
         const rect = panel.getBoundingClientRect();
+        let lastW = rect.width;
+        let lastH = rect.height;
         const onMove = (ev) => {
-          const nextW = Math.max(400, Math.min(window.innerWidth - rect.left - 12, rect.width + (ev.clientX - startX)));
-          const nextH = Math.max(420, Math.min(window.innerHeight - rect.top - 12, rect.height + (ev.clientY - startY)));
-          panel.style.width = `${nextW}px`;
-          panel.style.height = `${nextH}px`;
+          lastW = Math.max(400, Math.min(window.innerWidth - rect.left - 12, rect.width + (ev.clientX - startX)));
+          lastH = Math.max(420, Math.min(window.innerHeight - rect.top - 12, rect.height + (ev.clientY - startY)));
+          panel.style.width = `${lastW}px`;
+          panel.style.height = `${lastH}px`;
         };
         const onUp = () => {
           frame.style.pointerEvents = "auto";
+          saveSize(lastW, lastH);
           window.removeEventListener("pointermove", onMove);
           window.removeEventListener("pointerup", onUp);
         };
@@ -429,7 +461,9 @@
 
     function updateProgressToast(job) {
       if (!job) return;
+      activeJobId = job.id || "";
       isDownloadActive = job.status === "downloading" || job.status === "muxing";
+      const dark = isYouTubeDark();
 
       let toast = document.getElementById(TOAST_ID);
       if (!toast) {
@@ -439,14 +473,14 @@
           position: "fixed",
           right: "20px",
           bottom: "20px",
-          width: "340px",
+          width: "360px",
           maxWidth: "calc(100vw - 32px)",
           zIndex: "2147483647",
-          background: "#fffbf0",
-          color: "#1a1714",
-          border: "3px solid #1a1714",
-          boxShadow: "5px 5px 0 #1a1714",
-          padding: "12px 14px",
+          background: dark ? "#1b1a20" : "#fffbf0",
+          color: dark ? "#f5efe0" : "#1a1714",
+          border: `3px solid ${dark ? "#f5efe0" : "#1a1714"}`,
+          boxShadow: dark ? "5px 5px 0 #000000" : "5px 5px 0 #1a1714",
+          padding: "13px 15px",
           fontFamily: "system-ui, -apple-system, sans-serif",
           cursor: "pointer",
         });
@@ -457,7 +491,7 @@
           alignItems: "center",
           justifyContent: "space-between",
           gap: "8px",
-          marginBottom: "4px",
+          marginBottom: "5px",
         });
 
         const heading = document.createElement("div");
@@ -471,13 +505,32 @@
           flex: "1",
         });
 
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.setAttribute("data-toast-cancel", "1");
+        cancelBtn.textContent = "Cancel";
+        Object.assign(cancelBtn.style, {
+          background: "#d42b20",
+          color: "#fffbf0",
+          border: "1.5px solid #1a1714",
+          padding: "2px 8px",
+          fontSize: "11px",
+          fontWeight: "900",
+          cursor: "pointer",
+          flexShrink: "0",
+        });
+        cancelBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          cancelActiveJob();
+        });
+
         const dismiss = document.createElement("button");
         dismiss.type = "button";
         dismiss.textContent = "✕";
         dismiss.title = "Dismiss";
         Object.assign(dismiss.style, {
-          background: "#1a1714",
-          color: "#fffbf0",
+          background: dark ? "#f5efe0" : "#1a1714",
+          color: dark ? "#1a1714" : "#fffbf0",
           border: "none",
           width: "22px",
           height: "22px",
@@ -492,6 +545,7 @@
         });
 
         topRow.appendChild(heading);
+        topRow.appendChild(cancelBtn);
         topRow.appendChild(dismiss);
 
         const meta = document.createElement("div");
@@ -499,15 +553,15 @@
         Object.assign(meta.style, {
           fontSize: "13px",
           fontWeight: "800",
-          color: "#524c40",
+          color: dark ? "#b9b1a0" : "#524c40",
           marginBottom: "8px",
         });
 
         const track = document.createElement("div");
         Object.assign(track.style, {
           height: "10px",
-          border: "2px solid #1a1714",
-          background: "#f5efe0",
+          border: `2px solid ${dark ? "#f5efe0" : "#1a1714"}`,
+          background: dark ? "#111014" : "#f5efe0",
           overflow: "hidden",
         });
 
@@ -531,20 +585,21 @@
       const titleNode = toast.querySelector("[data-toast-title]");
       const metaNode = toast.querySelector("[data-toast-meta]");
       const fillNode = toast.querySelector("[data-toast-fill]");
+      const cancelNode = toast.querySelector("[data-toast-cancel]");
 
       if (titleNode) titleNode.textContent = `▼ HOLEN · ${job.title || "Download"}`;
       if (metaNode) metaNode.textContent = `${job.formatLabel} · ${job.detail}`;
+      if (cancelNode) cancelNode.style.display = isDownloadActive ? "inline-block" : "none";
       if (fillNode) {
         fillNode.style.width = `${Math.max(0, Math.min(100, Number(job.progress || 0)))}%`;
         fillNode.style.background =
-          job.status === "done" ? "#268a5b" : job.status === "error" ? "#d42b20" : "#1a56a0";
+          job.status === "done" ? "#268a5b" : job.status === "error" || job.status === "canceled" ? "#d42b20" : "#1a56a0";
       }
 
-      // If modal was closed while downloading and download just finished, clean up hidden modal after a moment
       if (!isDownloadActive && !isModalVisible) {
         setTimeout(() => {
           if (!isDownloadActive && !isModalVisible) destroyModal();
-        }, 4000);
+        }, 5000);
       }
     }
 
@@ -553,35 +608,62 @@
       if (!msg || msg.source !== "holen-embed") return;
       if (msg.type === "CLOSE") {
         hideModal();
+      } else if (msg.type === "STARTED") {
+        // Auto-close centered modal as soon as download starts so bottom-right bar takes over!
+        isDownloadActive = true;
+        hideModal();
       } else if (msg.type === "JOB_PROGRESS" && msg.job) {
         updateProgressToast(msg.job);
       }
     });
 
-    function buildButton() {
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && isModalVisible) hideModal();
+    });
+
+    function buildButton(isShort) {
       const btn = document.createElement("button");
       btn.id = BTN_ID;
       btn.type = "button";
       btn.title = "Download right here with HOLEN";
-      btn.textContent = "▼ HOLEN";
-      Object.assign(btn.style, {
-        display: "inline-flex",
-        alignItems: "center",
-        gap: "6px",
-        height: "36px",
-        padding: "0 14px",
-        marginLeft: "8px",
-        background: "#d42b20",
-        color: "#fffbf0",
-        border: "2px solid #1a1714",
-        boxShadow: "3px 3px 0 #1a1714",
-        fontFamily: "system-ui, -apple-system, sans-serif",
-        fontSize: "13px",
-        fontWeight: "800",
-        letterSpacing: "0.06em",
-        cursor: "pointer",
-        flexShrink: "0",
-      });
+      btn.textContent = isShort ? "▼" : "▼ HOLEN";
+      Object.assign(btn.style, isShort
+        ? {
+            display: "inline-flex",
+            alignItems: "center",
+            justifyContent: "center",
+            width: "48px",
+            height: "48px",
+            marginTop: "10px",
+            background: "#d42b20",
+            color: "#fffbf0",
+            border: "2.5px solid #1a1714",
+            boxShadow: "3px 3px 0 #1a1714",
+            fontFamily: "system-ui, -apple-system, sans-serif",
+            fontSize: "18px",
+            fontWeight: "900",
+            cursor: "pointer",
+            flexShrink: "0",
+          }
+        : {
+            display: "inline-flex",
+            alignItems: "center",
+            gap: "6px",
+            height: "36px",
+            padding: "0 14px",
+            marginLeft: "8px",
+            background: "#d42b20",
+            color: "#fffbf0",
+            border: "2px solid #1a1714",
+            boxShadow: "3px 3px 0 #1a1714",
+            fontFamily: "system-ui, -apple-system, sans-serif",
+            fontSize: "13px",
+            fontWeight: "800",
+            letterSpacing: "0.06em",
+            cursor: "pointer",
+            flexShrink: "0",
+          }
+      );
 
       btn.addEventListener("click", (e) => {
         e.preventDefault();
@@ -593,18 +675,21 @@
     }
 
     function inject() {
-      if (!/\/(watch|shorts)/.test(window.location.pathname)) return;
+      const isShort = window.location.pathname.startsWith("/shorts");
+      const isWatch = window.location.pathname.startsWith("/watch");
+      if (!isWatch && !isShort) return;
       if (document.getElementById(BTN_ID)) return;
-      const target =
-        document.querySelector("ytd-watch-metadata #actions #top-level-buttons-computed") ||
-        document.querySelector("#actions-inner #top-level-buttons-computed") ||
-        document.querySelector("ytd-reel-video-renderer[is-active] #actions");
-      if (target) target.appendChild(buildButton());
+      const target = isShort
+        ? document.querySelector("ytd-reel-video-renderer[is-active] #actions")
+        : document.querySelector("ytd-watch-metadata #actions #top-level-buttons-computed") ||
+          document.querySelector("#actions-inner #top-level-buttons-computed");
+      if (target) target.appendChild(buildButton(isShort));
     }
 
     const observer = new MutationObserver(() => inject());
     observer.observe(document.documentElement, { childList: true, subtree: true });
     window.addEventListener("yt-navigate-finish", () => {
+      document.getElementById(BTN_ID)?.remove();
       if (!isDownloadActive) destroyModal();
       setTimeout(inject, 300);
     });

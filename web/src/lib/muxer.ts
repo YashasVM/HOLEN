@@ -7,6 +7,12 @@ const CDN_BASES = [
   `https://unpkg.com/@ffmpeg/core@${CORE_VERSION}/dist/esm`,
 ];
 
+export interface MediaTags {
+  title?: string;
+  artist?: string;
+  coverBytes?: Uint8Array | null;
+}
+
 let ffmpegInstance: FFmpeg | null = null;
 let loadPromise: Promise<FFmpeg> | null = null;
 let jobChain: Promise<unknown> = Promise.resolve();
@@ -41,10 +47,26 @@ async function loadFFmpeg(onStatus?: (msg: string) => void): Promise<FFmpeg> {
   return loadPromise;
 }
 
+/**
+ * Quietly pre-warms FFmpeg WASM in the background as soon as a video preview loads
+ * so muxing starts instantaneously with zero stall at 95%.
+ */
+export function preloadFFmpeg(): void {
+  if (ffmpegInstance?.loaded || loadPromise) return;
+  void loadFFmpeg().catch(() => {});
+}
+
 function enqueue<T>(task: () => Promise<T>): Promise<T> {
   const next = jobChain.then(task, task);
   jobChain = next.catch(() => {});
   return next;
+}
+
+function metadataArgs(tags?: MediaTags): string[] {
+  const out: string[] = [];
+  if (tags?.title) out.push("-metadata", `title=${tags.title}`);
+  if (tags?.artist) out.push("-metadata", `artist=${tags.artist}`);
+  return out;
 }
 
 /**
@@ -56,7 +78,8 @@ export function muxVideoAndAudio(
   audioBytes: Uint8Array,
   container: "mp4" | "webm",
   onStatus?: (msg: string) => void,
-  exts?: { videoExt?: string; audioExt?: string }
+  exts?: { videoExt?: string; audioExt?: string },
+  tags?: MediaTags
 ): Promise<Uint8Array> {
   return enqueue(async () => {
     const ff = await loadFFmpeg(onStatus);
@@ -76,6 +99,7 @@ export function muxVideoAndAudio(
       if (container === "mp4" && aExt === "aac") {
         args.push("-bsf:a", "aac_adtstoasc");
       }
+      args.push(...metadataArgs(tags));
       if (container === "mp4") {
         args.push("-movflags", "+faststart");
       }
@@ -99,54 +123,82 @@ export function muxVideoAndAudio(
 }
 
 /**
- * Packages raw ADTS AAC (from HLS) into a proper M4A container with zero re-encoding.
+ * Packages raw ADTS AAC or M4A into a tagged M4A file (with title, artist & cover art).
  */
 export function packageAudioToM4a(
   audioBytes: Uint8Array,
   inputExt: string,
-  onStatus?: (msg: string) => void
+  onStatus?: (msg: string) => void,
+  tags?: MediaTags
 ): Promise<Uint8Array> {
-  if (inputExt === "m4a") return Promise.resolve(audioBytes);
+  if (inputExt === "m4a" && !tags?.title && !tags?.artist && !tags?.coverBytes) {
+    return Promise.resolve(audioBytes);
+  }
   return enqueue(async () => {
     const ff = await loadFFmpeg(onStatus);
     onStatus?.("Finishing audio…");
 
     const inName = `in_audio.${inputExt}`;
+    const coverName = "cover.jpg";
     const outName = "out.m4a";
+    const hasCover = Boolean(tags?.coverBytes && tags.coverBytes.byteLength > 200);
 
     try {
       await ff.writeFile(inName, audioBytes);
-      const args = ["-i", inName, "-vn", "-c:a", "copy"];
-      if (inputExt === "aac") args.push("-bsf:a", "aac_adtstoasc");
-      args.push("-movflags", "+faststart", outName);
+      if (hasCover && tags?.coverBytes) {
+        await ff.writeFile(coverName, tags.coverBytes);
+      }
 
-      const exitCode = await ff.exec(args);
+      // Try with embedded cover art first, fall back cleanly to audio+tags if cover fails
+      let exitCode = -1;
+      if (hasCover) {
+        const argsWithCover = ["-i", inName, "-i", coverName, "-map", "0:a:0", "-map", "1:v:0", "-c:a", "copy", "-c:v", "copy", "-disposition:v:0", "attached_pic"];
+        if (inputExt === "aac") argsWithCover.push("-bsf:a", "aac_adtstoasc");
+        argsWithCover.push(...metadataArgs(tags), "-movflags", "+faststart", outName);
+        exitCode = await ff.exec(argsWithCover);
+      }
+
+      if (exitCode !== 0) {
+        const args = ["-i", inName, "-vn", "-c:a", "copy"];
+        if (inputExt === "aac") args.push("-bsf:a", "aac_adtstoasc");
+        args.push(...metadataArgs(tags), "-movflags", "+faststart", outName);
+        exitCode = await ff.exec(args);
+      }
+
       if (exitCode !== 0) {
         throw new Error(`FFmpeg audio packaging exited with code ${exitCode}`);
       }
       const data = await ff.readFile(outName);
       return data instanceof Uint8Array ? data : new Uint8Array(data as unknown as ArrayBuffer);
     } finally {
-      await Promise.allSettled([ff.deleteFile(inName), ff.deleteFile(outName)]);
+      await Promise.allSettled([
+        ff.deleteFile(inName),
+        ff.deleteFile(coverName),
+        ff.deleteFile(outName),
+      ]);
     }
   });
 }
 
 /**
- * Transcodes an audio stream to high-quality VBR MP3 locally in the browser.
+ * Transcodes an audio stream to high-quality VBR MP3 with embedded ID3v2.3
+ * title, artist, and album cover artwork.
  */
 export function transcodeToMp3(
   audioBytes: Uint8Array,
   inputExt: string,
   onStatus?: (msg: string) => void,
-  onProgress?: (pct: number) => void
+  onProgress?: (pct: number) => void,
+  tags?: MediaTags
 ): Promise<Uint8Array> {
   return enqueue(async () => {
     const ff = await loadFFmpeg(onStatus);
     onStatus?.("Saving as MP3…");
 
     const inName = `in_audio.${inputExt}`;
+    const coverName = "cover.jpg";
     const outName = "out.mp3";
+    const hasCover = Boolean(tags?.coverBytes && tags.coverBytes.byteLength > 200);
 
     const progressHandler = ({ progress }: { progress: number }) => {
       if (Number.isFinite(progress)) {
@@ -157,16 +209,41 @@ export function transcodeToMp3(
 
     try {
       await ff.writeFile(inName, audioBytes);
-      const exitCode = await ff.exec([
-        "-i",
-        inName,
-        "-vn",
-        "-c:a",
-        "libmp3lame",
-        "-q:a",
-        "2",
-        outName,
-      ]);
+      if (hasCover && tags?.coverBytes) {
+        await ff.writeFile(coverName, tags.coverBytes);
+      }
+
+      let exitCode = -1;
+      if (hasCover) {
+        const argsWithCover = [
+          "-i", inName,
+          "-i", coverName,
+          "-map", "0:a:0",
+          "-map", "1:v:0",
+          "-c:a", "libmp3lame",
+          "-q:a", "2",
+          "-c:v", "copy",
+          "-id3v2_version", "3",
+          "-metadata:s:v", "title=Album cover",
+          "-metadata:s:v", "comment=Cover (front)",
+          ...metadataArgs(tags),
+          outName,
+        ];
+        exitCode = await ff.exec(argsWithCover);
+      }
+
+      if (exitCode !== 0) {
+        exitCode = await ff.exec([
+          "-i", inName,
+          "-vn",
+          "-c:a", "libmp3lame",
+          "-q:a", "2",
+          "-id3v2_version", "3",
+          ...metadataArgs(tags),
+          outName,
+        ]);
+      }
+
       if (exitCode !== 0) {
         throw new Error(`FFmpeg MP3 conversion exited with code ${exitCode}`);
       }
@@ -175,7 +252,11 @@ export function transcodeToMp3(
       return data instanceof Uint8Array ? data : new Uint8Array(data as unknown as ArrayBuffer);
     } finally {
       ff.off("progress", progressHandler);
-      await Promise.allSettled([ff.deleteFile(inName), ff.deleteFile(outName)]);
+      await Promise.allSettled([
+        ff.deleteFile(inName),
+        ff.deleteFile(coverName),
+        ff.deleteFile(outName),
+      ]);
     }
   });
 }

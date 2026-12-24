@@ -6,16 +6,20 @@ import {
   Download,
   ExternalLink,
   Github,
+  Globe,
   Loader2,
+  Moon,
   PlayCircle,
   RefreshCw,
   ShieldCheck,
   Smartphone,
   Square,
+  Sun,
   Trash2,
   X,
 } from "lucide-react";
 import {
+  bridgeFetchBytes,
   bridgeFetchJson,
   isBridgeOutdated,
   MIN_BRIDGE_VERSION,
@@ -25,9 +29,10 @@ import {
 } from "./lib/bridge";
 import { downloadStreamsConcurrently } from "./lib/downloader";
 import { fmtBytes, fmtDuration, fmtEta, fmtSpeed, sanitizeFilename } from "./lib/format";
-import { muxVideoAndAudio, packageAudioToM4a, transcodeToMp3 } from "./lib/muxer";
+import { muxVideoAndAudio, packageAudioToM4a, preloadFFmpeg, transcodeToMp3 } from "./lib/muxer";
 import { mimeForContainer, saveBytesToDisk } from "./lib/saveFile";
 import {
+  buildOptionsForLanguage,
   extractPlaylistId,
   extractVideoId,
   fetchPlaylistMetadata,
@@ -54,6 +59,7 @@ interface LocalJob {
 }
 
 const VALID_PRESETS = new Set<FormatPreset>(["best", "1080p", "720p", "audio", "mp3"]);
+const LARGE_FILE_WARN_BYTES = 1.2 * 1024 * 1024 * 1024; // 1.2 GiB
 
 const SIMPLE_LABELS: Record<FormatPreset, string> = {
   best: "Best / 4K",
@@ -91,6 +97,17 @@ function getStoreLink(): { label: string; url: string } {
   };
 }
 
+function resolveInitialTheme(): "light" | "dark" {
+  const params = new URLSearchParams(window.location.search);
+  const q = params.get("theme");
+  if (q === "dark" || q === "light") return q;
+  try {
+    const saved = localStorage.getItem("holen_theme");
+    if (saved === "dark" || saved === "light") return saved;
+  } catch {}
+  return "light";
+}
+
 export default function App() {
   const [bridge, setBridge] = useState<BridgeState>({
     connected: false,
@@ -98,6 +115,7 @@ export default function App() {
     version: "",
     directFetch: false,
   });
+  const [theme, setTheme] = useState<"light" | "dark">(resolveInitialTheme);
   const [showSetup, setShowSetup] = useState(false);
   const [showUninstall, setShowUninstall] = useState(false);
   const [videoAvailable, setVideoAvailable] = useState(true);
@@ -107,17 +125,40 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [videoMeta, setVideoMeta] = useState<VideoMetadata | null>(null);
+  const [selectedLang, setSelectedLang] = useState<string>("default");
   const [playlistMeta, setPlaylistMeta] = useState<PlaylistMetadata | null>(null);
   const [selectedPreset, setSelectedPreset] = useState<FormatPreset>("1080p");
   const [selectedPlaylistIds, setSelectedPlaylistIds] = useState<Set<string>>(new Set());
+  const [playlistProgress, setPlaylistProgress] = useState<{ done: number; total: number; running: boolean } | null>(null);
 
   const [jobs, setJobs] = useState<LocalJob[]>([]);
   const controllersRef = useRef<Map<string, AbortController>>(new Map());
+  const playlistCancelRef = useRef(false);
   const handledAutoRef = useRef(false);
 
   const onAndroid = useMemo(() => /Android/i.test(navigator.userAgent), []);
   const isEmbed = useMemo(() => new URLSearchParams(window.location.search).get("embed") === "1", []);
   const storeInfo = useMemo(() => getStoreLink(), []);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    if (!isEmbed) {
+      try {
+        localStorage.setItem("holen_theme", theme);
+      } catch {}
+    }
+  }, [theme, isEmbed]);
+
+  const activeOptions = useMemo(() => {
+    if (!videoMeta) return [];
+    if (videoMeta.audioLanguages.length <= 1) return videoMeta.options;
+    return buildOptionsForLanguage(videoMeta.formats, selectedLang);
+  }, [videoMeta, selectedLang]);
+
+  const selectedOption = useMemo(
+    () => activeOptions.find((o) => o.id === selectedPreset),
+    [activeOptions, selectedPreset]
+  );
 
   const chatGptAuditUrl = useMemo(() => {
     const scriptUrl = `${window.location.origin}/holen-bridge.user.js`;
@@ -146,15 +187,46 @@ export default function App() {
     };
   }, []);
 
+  // Listen for Cancel requests from the parent YouTube progress toast + Esc to close
+  useEffect(() => {
+    if (!isEmbed) return;
+    const onMsg = (ev: MessageEvent) => {
+      const m = ev.data;
+      if (m && m.source === "holen-host" && m.type === "CANCEL_JOB") {
+        if (m.id && controllersRef.current.has(m.id)) {
+          controllersRef.current.get(m.id)?.abort();
+        } else {
+          controllersRef.current.forEach((ctrl) => ctrl.abort());
+        }
+      }
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && window.parent !== window) {
+        window.parent.postMessage({ source: "holen-embed", type: "CLOSE" }, "*");
+      }
+    };
+    window.addEventListener("message", onMsg);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("message", onMsg);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [isEmbed]);
+
   const updateJob = useCallback((id: string, patch: Partial<LocalJob>) => {
     setJobs((prev) => prev.map((j) => (j.id === id ? { ...j, ...patch } : j)));
   }, []);
 
   const startVideoDownload = useCallback(
-    async (meta: VideoMetadata, preset: FormatPreset) => {
+    async (meta: VideoMetadata, preset: FormatPreset, langOverride?: string) => {
+      const opts =
+        langOverride && meta.audioLanguages.length > 1
+          ? buildOptionsForLanguage(meta.formats, langOverride)
+          : meta.options;
+
       const option: FormatOption | undefined =
-        meta.options.find((o) => o.id === preset && o.available) ||
-        meta.options.find((o) => o.available);
+        opts.find((o) => o.id === preset && o.available) ||
+        opts.find((o) => o.available);
 
       if (!option) {
         setErrorMsg("That quality isn't available for this video.");
@@ -178,6 +250,19 @@ export default function App() {
         ...prev,
       ]);
 
+      // In YouTube inline modal, auto-close modal smoothly so user goes right back to their video
+      if (isEmbed && window.parent !== window) {
+        setTimeout(() => {
+          window.parent.postMessage({ source: "holen-embed", type: "STARTED", id: jobId }, "*");
+        }, 280);
+      }
+
+      // Fetch cover artwork JPEG in parallel for MP3 / M4A metadata tags (best-effort)
+      const coverPromise: Promise<Uint8Array | null> =
+        (option.id === "audio" || option.id === "mp3") && meta.thumbnail
+          ? bridgeFetchBytes(meta.thumbnail, controller.signal).catch(() => null)
+          : Promise.resolve(null);
+
       try {
         let finalBytes: Uint8Array;
         let container = option.container;
@@ -186,17 +271,22 @@ export default function App() {
           const aud = option.audioStream;
           if (!aud) throw new Error("Audio unavailable.");
 
-          const [audioTrack] = await downloadStreamsConcurrently(
-            [{ url: aud.url, contentLength: aud.contentLength, isHls: aud.isHls, isAudio: true }],
-            (p) => {
-              const bits = [`${p.percent}%`, fmtSpeed(p.speedBytesPerSec), fmtEta(p.etaSeconds)].filter(Boolean);
-              updateJob(jobId, {
-                progress: option.id === "mp3" ? Math.round(p.percent * 0.7) : Math.round(p.percent * 0.92),
-                detail: bits.join(" · "),
-              });
-            },
-            controller.signal
-          );
+          const [[audioTrack], coverBytes] = await Promise.all([
+            downloadStreamsConcurrently(
+              [{ url: aud.url, contentLength: aud.contentLength, isHls: aud.isHls, isAudio: true }],
+              (p) => {
+                const bits = [`${p.percent}%`, fmtSpeed(p.speedBytesPerSec), fmtEta(p.etaSeconds)].filter(Boolean);
+                updateJob(jobId, {
+                  progress: option.id === "mp3" ? Math.round(p.percent * 0.7) : Math.round(p.percent * 0.92),
+                  detail: bits.join(" · "),
+                });
+              },
+              controller.signal
+            ),
+            coverPromise,
+          ]);
+
+          const tags = { title: meta.title, artist: meta.uploader, coverBytes };
 
           if (option.id === "mp3") {
             updateJob(jobId, { status: "muxing", detail: "Saving as MP3…" });
@@ -204,12 +294,13 @@ export default function App() {
               audioTrack.bytes,
               audioTrack.ext,
               () => updateJob(jobId, { detail: "Saving as MP3…" }),
-              (pct) => updateJob(jobId, { progress: 70 + Math.round(pct * 0.3) })
+              (pct) => updateJob(jobId, { progress: 70 + Math.round(pct * 0.3) }),
+              tags
             );
             container = "mp3";
           } else {
             updateJob(jobId, { status: "muxing", progress: 95, detail: "Finishing audio…" });
-            finalBytes = await packageAudioToM4a(audioTrack.bytes, audioTrack.ext);
+            finalBytes = await packageAudioToM4a(audioTrack.bytes, audioTrack.ext, undefined, tags);
             container = "m4a";
           }
         } else {
@@ -246,7 +337,8 @@ export default function App() {
               audioTrack.bytes,
               option.container === "webm" ? "webm" : "mp4",
               () => updateJob(jobId, { detail: "Finishing video…" }),
-              { videoExt: videoTrack.ext, audioExt: audioTrack.ext }
+              { videoExt: videoTrack.ext, audioExt: audioTrack.ext },
+              { title: meta.title, artist: meta.uploader }
             );
           }
         }
@@ -278,7 +370,7 @@ export default function App() {
         controllersRef.current.delete(jobId);
       }
     },
-    [updateJob]
+    [updateJob, isEmbed]
   );
 
   const analyzeUrl = useCallback(
@@ -304,15 +396,19 @@ export default function App() {
           const pl = await fetchPlaylistMetadata(playlistId, bridgeFetchJson);
           setPlaylistMeta(pl);
           setSelectedPlaylistIds(new Set(pl.entries.slice(0, 10).map((e) => e.id)));
+          preloadFFmpeg();
           return;
         }
 
         if (videoId) {
           const meta = await fetchVideoMetadata(videoId, bridgeFetchJson);
           setVideoMeta(meta);
+          setSelectedLang(meta.defaultLanguage);
+          // Pre-warm FFmpeg WASM in the background while the user chooses a quality
+          preloadFFmpeg();
           const preset = opts?.presetOverride || selectedPreset;
           if (opts?.presetOverride) setSelectedPreset(opts.presetOverride);
-          if (opts?.autoDownload) void startVideoDownload(meta, preset);
+          if (opts?.autoDownload) void startVideoDownload(meta, preset, meta.defaultLanguage);
           return;
         }
 
@@ -348,10 +444,17 @@ export default function App() {
   const handlePlaylistDownload = async () => {
     if (!playlistMeta) return;
     const chosen = playlistMeta.entries.filter((e) => selectedPlaylistIds.has(e.id));
+    if (!chosen.length) return;
+    playlistCancelRef.current = false;
+    setPlaylistProgress({ done: 0, total: chosen.length, running: true });
+
+    let done = 0;
     for (const entry of chosen) {
+      if (playlistCancelRef.current) break;
       try {
         const meta = await fetchVideoMetadata(entry.id, bridgeFetchJson);
-        await startVideoDownload(meta, selectedPreset);
+        if (playlistCancelRef.current) break;
+        await startVideoDownload(meta, selectedPreset, meta.defaultLanguage);
       } catch (err) {
         setJobs((prev) => [
           {
@@ -366,7 +469,10 @@ export default function App() {
           ...prev,
         ]);
       }
+      done += 1;
+      setPlaylistProgress({ done, total: chosen.length, running: !playlistCancelRef.current && done < chosen.length });
     }
+    setPlaylistProgress((prev) => (prev ? { ...prev, running: false } : null));
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
@@ -391,7 +497,7 @@ export default function App() {
     return () => clearTimeout(t);
   }, [isEmbed, bridge.connected]);
 
-  // Stream live job progress to the parent YouTube page for the bottom-right progress bar
+  // Stream live job progress to parent YouTube page for the bottom-right progress bar
   useEffect(() => {
     if (!isEmbed || window.parent === window) return;
     const latest = jobs[0];
@@ -413,7 +519,7 @@ export default function App() {
     );
   }, [isEmbed, jobs]);
 
-  // Compact inline popup mode (?embed=1) rendered directly inside YouTube!
+  // Centered resizable inline modal mode (?embed=1) directly inside YouTube
   if (isEmbed) {
     const incomingUrl = new URLSearchParams(window.location.search).get("url") || "";
     const fullTabUrl = incomingUrl ? `${window.location.origin}/?url=${encodeURIComponent(incomingUrl)}` : window.location.origin;
@@ -421,37 +527,37 @@ export default function App() {
     return (
       <main className="embed-shell">
         {!bridge.connected && !embedTimedOut && (
-          <div className="embed-video-row" style={{ justifyContent: "center", padding: "24px 12px", fontWeight: 800 }}>
-            <Loader2 size={16} className="spin" /> Connecting to HOLEN…
+          <div className="embed-video-row" style={{ justifyContent: "center", padding: "28px 14px", fontWeight: 800, fontSize: "16px" }}>
+            <Loader2 size={18} className="spin" /> Connecting to HOLEN…
           </div>
         )}
 
         {!bridge.connected && embedTimedOut && (
-          <div className="embed-video-row" style={{ flexDirection: "column", alignItems: "stretch", gap: "10px", padding: "14px" }}>
-            <strong style={{ fontSize: "13px" }}>HOLEN script didn't connect inside YouTube</strong>
-            <span style={{ fontSize: "12px", color: "var(--muted)" }}>
+          <div className="embed-video-row" style={{ flexDirection: "column", alignItems: "stretch", gap: "12px", padding: "16px" }}>
+            <strong style={{ fontSize: "16px" }}>HOLEN script didn't connect inside YouTube</strong>
+            <span style={{ fontSize: "14px", color: "var(--muted)" }}>
               Make sure you updated to v{MIN_BRIDGE_VERSION} (and Tampermonkey is allowed to run in iframes).
             </span>
             <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
               <a className="btn btn-red btn-sm" href="/holen-bridge.user.js" target="_blank" rel="noreferrer">
-                <Download size={13} /> Update v{MIN_BRIDGE_VERSION}
+                <Download size={14} /> Update v{MIN_BRIDGE_VERSION}
               </a>
               <a className="btn btn-sm" href={fullTabUrl} target="_blank" rel="noreferrer">
-                Open Full Page <ExternalLink size={12} />
+                Open Full Page <ExternalLink size={13} />
               </a>
             </div>
           </div>
         )}
 
         {bridge.connected && analyzing && (
-          <div className="embed-video-row" style={{ justifyContent: "center", padding: "24px 12px", fontWeight: 800 }}>
-            <Loader2 size={16} className="spin" /> Loading video sizes…
+          <div className="embed-video-row" style={{ justifyContent: "center", padding: "28px 14px", fontWeight: 800, fontSize: "16px" }}>
+            <Loader2 size={18} className="spin" /> Loading video sizes…
           </div>
         )}
 
         {errorMsg && (
-          <div className="alert" style={{ marginTop: 0 }}>
-            <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+          <div className="alert" style={{ marginTop: 0, fontSize: "14px" }}>
+            <AlertTriangle size={17} style={{ flexShrink: 0 }} />
             <span>{errorMsg}</span>
           </div>
         )}
@@ -469,14 +575,33 @@ export default function App() {
               </div>
             </div>
 
+            {videoMeta.audioLanguages.length > 1 && (
+              <div className="lang-bar">
+                <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                  <Globe size={15} /> Audio language
+                </span>
+                <select
+                  className="lang-select"
+                  value={selectedLang}
+                  onChange={(e) => setSelectedLang(e.target.value)}
+                >
+                  {videoMeta.audioLanguages.map((lang) => (
+                    <option key={lang.code} value={lang.code}>
+                      {lang.label}{lang.isDefault ? " (Original)" : ""}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
             <div className="embed-formats">
-              {videoMeta.options.map((opt) => (
+              {activeOptions.map((opt) => (
                 <button
                   key={opt.id}
                   type="button"
                   className="embed-fmt-btn"
                   disabled={!opt.available}
-                  onClick={() => void startVideoDownload(videoMeta, opt.id)}
+                  onClick={() => void startVideoDownload(videoMeta, opt.id, selectedLang)}
                 >
                   <span>{SIMPLE_LABELS[opt.id]}</span>
                   <span className="embed-fmt-right">
@@ -492,9 +617,9 @@ export default function App() {
         {jobs.length > 0 && (
           <div className="queue-list">
             {jobs.slice(0, 3).map((job) => (
-              <div key={job.id} className="job-card" style={{ gridTemplateColumns: "1fr auto", padding: "8px 10px" }}>
+              <div key={job.id} className="job-card" style={{ gridTemplateColumns: "1fr auto", padding: "10px 12px" }}>
                 <div style={{ minWidth: 0 }}>
-                  <div className="job-meta" style={{ color: "var(--ink)" }}>
+                  <div className="job-meta" style={{ color: "var(--ink)", fontSize: "14px" }}>
                     {job.formatLabel} · {job.detail}
                   </div>
                   <div className="progress-track">
@@ -504,10 +629,10 @@ export default function App() {
                     />
                   </div>
                 </div>
-                <div style={{ display: "flex", gap: "4px" }}>
+                <div style={{ display: "flex", gap: "6px" }}>
                   {(job.status === "downloading" || job.status === "muxing") && (
                     <button type="button" className="btn btn-sm" onClick={() => controllersRef.current.get(job.id)?.abort()}>
-                      <X size={13} />
+                      <X size={14} />
                     </button>
                   )}
                   {job.status === "done" && job.blobBytes && job.filename && job.mimeType && (
@@ -516,7 +641,7 @@ export default function App() {
                       className="btn btn-green btn-sm"
                       onClick={() => saveBytesToDisk(job.blobBytes!, job.filename!, job.mimeType!)}
                     >
-                      <Download size={13} />
+                      <Download size={14} />
                     </button>
                   )}
                 </div>
@@ -538,6 +663,16 @@ export default function App() {
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+            title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+            aria-label="Toggle theme"
+          >
+            {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+          </button>
+
           <button
             type="button"
             className={`status-pill ${bridge.connected ? "ready" : ""}`}
@@ -622,7 +757,7 @@ export default function App() {
           <div>
             <strong>Update HOLEN script to v{MIN_BRIDGE_VERSION}</strong>
             <div style={{ fontSize: "13px", color: "var(--muted)" }}>
-              You're on v{bridge.version || "1.0.0"} — update in 1 click for full download speed.
+              You're on v{bridge.version || "1.0.0"} — update in 1 click for the resizable YouTube popup, dark sync &amp; live corner progress bar.
             </div>
           </div>
           <div style={{ display: "flex", gap: "8px" }}>
@@ -681,7 +816,7 @@ export default function App() {
 
           <div className="yt-feature-bar">
             <span>
-              <strong>Direct YouTube button:</strong> Skip copy-pasting — click it right under any video.
+              <strong>Direct YouTube popup:</strong> Click it under any video — pick a size without leaving YouTube.
             </span>
             <span className="yt-mock-actions" aria-hidden="true">
               <span className="yt-mock-pill">👍 Like</span>
@@ -712,7 +847,7 @@ export default function App() {
 
           <div className="yt-feature-bar" style={{ marginTop: 0, marginBottom: "14px" }}>
             <span>
-              <strong>Direct YouTube button included</strong> (no copy-pasting needed)
+              <strong>Direct YouTube popup included</strong> (no redirect, no copy-pasting)
             </span>
             <span className="yt-mock-actions" aria-hidden="true">
               <span className="yt-mock-pill">👍 Like</span>
@@ -748,7 +883,6 @@ export default function App() {
             </li>
           </ol>
 
-          {/* ── Full Code Transparency & AI Safety Check ──────── */}
           <div className="trust-box">
             <div className="trust-title">
               <ShieldCheck size={16} /> 100% open &amp; readable — check it yourself
@@ -767,7 +901,6 @@ export default function App() {
             </div>
           </div>
 
-          {/* ── Real Screen Recording Walkthrough ─────────────── */}
           {videoAvailable && (
             <div className="video-box">
               <div className="video-caption">
@@ -817,8 +950,27 @@ export default function App() {
             </div>
           </div>
 
+          {videoMeta.audioLanguages.length > 1 && (
+            <div className="lang-bar" style={{ marginBottom: "14px" }}>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                <Globe size={15} /> Audio track
+              </span>
+              <select
+                className="lang-select"
+                value={selectedLang}
+                onChange={(e) => setSelectedLang(e.target.value)}
+              >
+                {videoMeta.audioLanguages.map((lang) => (
+                  <option key={lang.code} value={lang.code}>
+                    {lang.label}{lang.isDefault ? " (Original)" : ""}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           <div className="format-row">
-            {videoMeta.options.map((opt) => (
+            {activeOptions.map((opt) => (
               <button
                 key={opt.id}
                 type="button"
@@ -832,10 +984,20 @@ export default function App() {
             ))}
           </div>
 
+          {selectedOption?.estimatedBytes && selectedOption.estimatedBytes > LARGE_FILE_WARN_BYTES && (
+            <div className="warn-note">
+              <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: "1px" }} />
+              <span>
+                Large file ({fmtBytes(selectedOption.estimatedBytes)}). Browser downloads buffer in RAM—for very long 4K
+                videos, <strong>1080p</strong> or <code>npx holen-dl</code> is safer.
+              </span>
+            </div>
+          )}
+
           <button
             type="button"
             className="btn btn-green btn-lg"
-            onClick={() => void startVideoDownload(videoMeta, selectedPreset)}
+            onClick={() => void startVideoDownload(videoMeta, selectedPreset, selectedLang)}
           >
             <Download size={18} /> Download {SIMPLE_LABELS[selectedPreset]}
           </button>
@@ -845,7 +1007,14 @@ export default function App() {
       {/* ── Playlist Picker ───────────────────────────────────── */}
       {playlistMeta && (
         <section className="card">
-          <h2 className="preview-title">{playlistMeta.title}</h2>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+            <h2 className="preview-title" style={{ marginBottom: 0 }}>{playlistMeta.title}</h2>
+            {playlistProgress && (
+              <span style={{ fontSize: "13px", fontWeight: 800, color: "var(--green)" }}>
+                {playlistProgress.done} / {playlistProgress.total} processed
+              </span>
+            )}
+          </div>
           <div className="playlist-bar">
             <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
               {(["best", "1080p", "720p", "audio", "mp3"] as FormatPreset[]).map((p) => (
@@ -859,14 +1028,29 @@ export default function App() {
                 </button>
               ))}
             </div>
-            <button
-              type="button"
-              className="btn btn-green btn-sm"
-              disabled={selectedPlaylistIds.size === 0}
-              onClick={() => void handlePlaylistDownload()}
-            >
-              <Download size={14} /> Download {selectedPlaylistIds.size}
-            </button>
+            <div style={{ display: "flex", gap: "6px" }}>
+              {playlistProgress?.running ? (
+                <button
+                  type="button"
+                  className="btn btn-red btn-sm"
+                  onClick={() => {
+                    playlistCancelRef.current = true;
+                    controllersRef.current.forEach((c) => c.abort());
+                  }}
+                >
+                  <X size={14} /> Stop Batch
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-green btn-sm"
+                  disabled={selectedPlaylistIds.size === 0}
+                  onClick={() => void handlePlaylistDownload()}
+                >
+                  <Download size={14} /> Download {selectedPlaylistIds.size}
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="playlist-list">
@@ -959,7 +1143,7 @@ export default function App() {
         </section>
       )}
 
-      {/* ── Always-Visible Transparency Footer (GitHub, Code, AI Audit, Uninstall) */}
+      {/* ── Always-Visible Transparency Footer ────────────────── */}
       <footer className="footer">
         <div className="footer-links">
           <a className="btn btn-sm" href="https://github.com/YashasVM/HOLEN" target="_blank" rel="noreferrer">

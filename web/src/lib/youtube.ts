@@ -16,6 +16,15 @@ export interface StreamFormat {
   isProgressive: boolean;
   isHls?: boolean;
   audioGroupId?: string;
+  language?: string;
+  languageName?: string;
+  isDefaultAudio?: boolean;
+}
+
+export interface AudioLanguageOption {
+  code: string;
+  label: string;
+  isDefault: boolean;
 }
 
 export interface FormatOption {
@@ -38,6 +47,8 @@ export interface VideoMetadata {
   webpageUrl: string;
   formats: StreamFormat[];
   options: FormatOption[];
+  audioLanguages: AudioLanguageOption[];
+  defaultLanguage: string;
 }
 
 export interface PlaylistEntry {
@@ -190,11 +201,6 @@ function extractItagFromHlsUrl(url: string): number {
   return m ? Number(m[1]) : 0;
 }
 
-/**
- * Parses a YouTube VISIONOS HLS master playlist into StreamFormat entries.
- * HLS streams bypass GVS 32 MiB PO-Token byte-range gates and download reliably
- * to 100% across all video lengths and music/Mix URLs.
- */
 function parseHlsMaster(masterText: string, durationSec: number): StreamFormat[] {
   const lines = masterText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const formats: StreamFormat[] = [];
@@ -205,10 +211,14 @@ function parseHlsMaster(masterText: string, durationSec: number): StreamFormat[]
     if (line.startsWith("#EXT-X-MEDIA:") && /TYPE=AUDIO/i.test(line)) {
       const uri = line.match(/URI="([^"]+)"/)?.[1];
       const groupId = line.match(/GROUP-ID="([^"]+)"/)?.[1] || "";
+      const language = (line.match(/LANGUAGE="([^"]+)"/)?.[1] || "").trim();
+      const name = (line.match(/NAME="([^"]+)"/)?.[1] || language || "Original").trim();
+      const isDefault = /DEFAULT=YES/i.test(line);
       if (!uri) continue;
       const itag = extractItagFromHlsUrl(uri) || Number(groupId) || 0;
       const clen = extractClenFromHlsUrl(uri);
-      const bitrate = itag === 234 ? 128000 : itag === 233 ? 48000 : clen && durationSec ? Math.round((clen * 8) / durationSec) : 128000;
+      const bitrate =
+        itag === 234 ? 128000 : itag === 233 ? 48000 : clen && durationSec ? Math.round((clen * 8) / durationSec) : 128000;
       formats.push({
         itag,
         url: uri,
@@ -225,6 +235,9 @@ function parseHlsMaster(masterText: string, durationSec: number): StreamFormat[]
         isProgressive: false,
         isHls: true,
         audioGroupId: groupId,
+        language: language || "default",
+        languageName: name,
+        isDefaultAudio: isDefault,
       });
       continue;
     }
@@ -277,6 +290,11 @@ function normalizeFormat(raw: any, isProgressive: boolean): StreamFormat | null 
   const isAudio = mimeType.startsWith("audio/");
   if (!isVideo && !isAudio) return null;
 
+  const track = raw.audioTrack || {};
+  const language = String(track.id || "").split(".")[0] || "default";
+  const languageName = String(track.displayName || "Original");
+  const isDefaultAudio = Boolean(track.audioIsDefault) || language === "default";
+
   return {
     itag: Number(raw.itag || 0),
     url: raw.url,
@@ -292,20 +310,61 @@ function normalizeFormat(raw: any, isProgressive: boolean): StreamFormat | null 
     isAudio: isAudio || isProgressive,
     isProgressive,
     isHls: false,
+    language,
+    languageName,
+    isDefaultAudio,
   };
 }
 
-function pickBestAudio(formats: StreamFormat[], preferGroupId?: string): StreamFormat | undefined {
+export function extractAudioLanguages(formats: StreamFormat[]): {
+  languages: AudioLanguageOption[];
+  defaultLanguage: string;
+} {
+  const byCode = new Map<string, AudioLanguageOption>();
+  for (const f of formats) {
+    if (!f.isAudio || f.isVideo) continue;
+    const code = f.language || "default";
+    const existing = byCode.get(code);
+    if (!existing || (f.isDefaultAudio && !existing.isDefault)) {
+      byCode.set(code, {
+        code,
+        label: f.languageName || code,
+        isDefault: Boolean(f.isDefaultAudio),
+      });
+    }
+  }
+  const languages = Array.from(byCode.values()).sort((a, b) => Number(b.isDefault) - Number(a.isDefault) || a.label.localeCompare(b.label));
+  const defaultLanguage = languages.find((l) => l.isDefault)?.code || languages[0]?.code || "default";
+  return { languages, defaultLanguage };
+}
+
+function pickBestAudio(
+  formats: StreamFormat[],
+  preferGroupId?: string,
+  preferredLanguage?: string
+): StreamFormat | undefined {
   const audioOnly = formats.filter((f) => f.isAudio && !f.isVideo);
+  if (!audioOnly.length) return undefined;
+
+  // Filter by chosen language first, else prefer DEFAULT=YES original track so multi-dub videos never grab the wrong dub!
+  let pool = audioOnly;
+  if (preferredLanguage) {
+    const langMatches = audioOnly.filter((f) => (f.language || "default") === preferredLanguage);
+    if (langMatches.length) pool = langMatches;
+  } else {
+    const defaultMatches = audioOnly.filter((f) => f.isDefaultAudio);
+    if (defaultMatches.length) pool = defaultMatches;
+  }
+
   if (preferGroupId) {
-    const exact = audioOnly.find((f) => f.audioGroupId === preferGroupId);
+    const exact = pool.find((f) => f.audioGroupId === preferGroupId);
     if (exact) return exact;
   }
-  const mp4Audio = audioOnly
+  const mp4Audio = pool
     .filter((f) => f.mimeType === "audio/mp4")
     .sort((a, b) => b.bitrate - a.bitrate || b.contentLength - a.contentLength);
   if (mp4Audio.length) return mp4Audio[0];
-  return audioOnly.sort((a, b) => b.bitrate - a.bitrate)[0];
+  return [...pool].sort((a, b) => b.bitrate - a.bitrate)[0];
 }
 
 function pickVideoForMaxHeight(
@@ -333,8 +392,8 @@ function pickVideoForMaxHeight(
   return [...candidates].sort((a, b) => score(b) - score(a) || b.bitrate - a.bitrate)[0];
 }
 
-function buildOptions(formats: StreamFormat[]): FormatOption[] {
-  const defaultAudio = pickBestAudio(formats);
+export function buildOptionsForLanguage(formats: StreamFormat[], language?: string): FormatOption[] {
+  const defaultAudio = pickBestAudio(formats, undefined, language);
 
   const makeVideoOption = (
     id: "best" | "1080p" | "720p",
@@ -346,7 +405,7 @@ function buildOptions(formats: StreamFormat[]): FormatOption[] {
     if (!vid) {
       return { id, label, detail: "Unavailable", available: false, estimatedBytes: null, container: "mp4" };
     }
-    const aud = vid.isProgressive ? undefined : pickBestAudio(formats, vid.audioGroupId) || defaultAudio;
+    const aud = vid.isProgressive ? undefined : pickBestAudio(formats, vid.audioGroupId, language) || defaultAudio;
     const container: "mp4" | "webm" = vid.mimeType === "video/webm" ? "webm" : "mp4";
     const totalBytes = (vid.contentLength || 0) + (aud?.contentLength || 0);
     const codecTag = vid.codec.startsWith("avc1")
@@ -448,7 +507,6 @@ export async function fetchVideoMetadata(
     const thumbs = details.thumbnail?.thumbnails || [];
     const bestThumb = thumbs[thumbs.length - 1]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
 
-    // Prefer VISIONOS HLS manifest whenever available: no 32 MiB PO-Token 403 gate!
     let formats: StreamFormat[] = [];
     const hlsUrl = data?.streamingData?.hlsManifestUrl;
     if (typeof hlsUrl === "string" && hlsUrl.startsWith("https://")) {
@@ -459,7 +517,7 @@ export async function fetchVideoMetadata(
           formats = parseHlsMaster(masterText, duration);
         }
       } catch {
-        // Fall through to adaptiveFormats below
+        // Fall through to adaptiveFormats
       }
     }
 
@@ -478,6 +536,8 @@ export async function fetchVideoMetadata(
       continue;
     }
 
+    const { languages, defaultLanguage } = extractAudioLanguages(formats);
+
     return {
       videoId,
       title: String(details.title || `YouTube Video (${videoId})`),
@@ -486,7 +546,9 @@ export async function fetchVideoMetadata(
       thumbnail: bestThumb,
       webpageUrl: `https://www.youtube.com/watch?v=${videoId}`,
       formats,
-      options: buildOptions(formats),
+      options: buildOptionsForLanguage(formats, defaultLanguage),
+      audioLanguages: languages,
+      defaultLanguage,
     };
   }
 

@@ -1,6 +1,6 @@
 export type BridgeMode = "extension" | "userscript" | null;
 
-export const MIN_BRIDGE_VERSION = "1.3.0";
+export const MIN_BRIDGE_VERSION = "1.4.0";
 
 export function isBridgeOutdated(version: string): boolean {
   const parse = (v: string) => v.split(".").map((n) => parseInt(n, 10) || 0);
