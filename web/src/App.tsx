@@ -380,11 +380,48 @@ export default function App() {
   const outdatedBridge = bridge.connected && bridge.mode === "userscript" && isBridgeOutdated(bridge.version);
   const needsSetup = !bridge.connected || showSetup;
 
+  const [embedTimedOut, setEmbedTimedOut] = useState(false);
+
+  useEffect(() => {
+    if (!isEmbed || bridge.connected) {
+      setEmbedTimedOut(false);
+      return;
+    }
+    const t = setTimeout(() => setEmbedTimedOut(true), 2500);
+    return () => clearTimeout(t);
+  }, [isEmbed, bridge.connected]);
+
   // Compact inline popup mode (?embed=1) rendered directly inside YouTube!
   if (isEmbed) {
+    const incomingUrl = new URLSearchParams(window.location.search).get("url") || "";
+    const fullTabUrl = incomingUrl ? `${window.location.origin}/?url=${encodeURIComponent(incomingUrl)}` : window.location.origin;
+
     return (
       <main className="embed-shell">
-        {analyzing && (
+        {!bridge.connected && !embedTimedOut && (
+          <div className="embed-video-row" style={{ justifyContent: "center", padding: "24px 12px", fontWeight: 800 }}>
+            <Loader2 size={16} className="spin" /> Connecting to HOLEN…
+          </div>
+        )}
+
+        {!bridge.connected && embedTimedOut && (
+          <div className="embed-video-row" style={{ flexDirection: "column", alignItems: "stretch", gap: "10px", padding: "14px" }}>
+            <strong style={{ fontSize: "13px" }}>HOLEN script didn't connect inside YouTube</strong>
+            <span style={{ fontSize: "12px", color: "var(--muted)" }}>
+              Make sure you updated to v{MIN_BRIDGE_VERSION} (and Tampermonkey is allowed to run in iframes).
+            </span>
+            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+              <a className="btn btn-red btn-sm" href="/holen-bridge.user.js" target="_blank" rel="noreferrer">
+                <Download size={13} /> Update v{MIN_BRIDGE_VERSION}
+              </a>
+              <a className="btn btn-sm" href={fullTabUrl} target="_blank" rel="noreferrer">
+                Open Full Page <ExternalLink size={12} />
+              </a>
+            </div>
+          </div>
+        )}
+
+        {bridge.connected && analyzing && (
           <div className="embed-video-row" style={{ justifyContent: "center", padding: "24px 12px", fontWeight: 800 }}>
             <Loader2 size={16} className="spin" /> Loading video sizes…
           </div>
