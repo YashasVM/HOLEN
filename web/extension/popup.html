@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>HOLEN</title>
+    <style>
+      * { box-sizing: border-box; margin: 0; padding: 0; }
+      body {
+        width: 320px;
+        background: #f5efe0;
+        color: #1a1714;
+        font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+        padding: 16px;
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        border-bottom: 2px solid #1a1714;
+        padding-bottom: 10px;
+        margin-bottom: 12px;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-weight: 900;
+        letter-spacing: 0.08em;
+        font-size: 16px;
+      }
+      .mark {
+        width: 24px;
+        height: 24px;
+        background: #d42b20;
+        color: #fffbf0;
+        display: grid;
+        place-items: center;
+        border: 2px solid #1a1714;
+        font-size: 12px;
+      }
+      .badge {
+        font-size: 10px;
+        font-weight: 800;
+        text-transform: uppercase;
+        padding: 2px 6px;
+        border: 1.5px solid #1a1714;
+        background: #268a5b;
+        color: #fffbf0;
+      }
+      .badge.warn { background: #f0bc1e; color: #1a1714; }
+      .card {
+        background: #fffbf0;
+        border: 2px solid #1a1714;
+        box-shadow: 3px 3px 0 #1a1714;
+        padding: 12px;
+        margin-bottom: 12px;
+      }
+      .label {
+        font-size: 11px;
+        font-weight: 800;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: #78705f;
+        margin-bottom: 6px;
+      }
+      .title {
+        font-size: 13px;
+        font-weight: 700;
+        line-height: 1.35;
+        margin-bottom: 10px;
+        word-break: break-word;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+      }
+      button {
+        font: inherit;
+        cursor: pointer;
+        border: 2px solid #1a1714;
+        background: #fffbf0;
+        color: #1a1714;
+        padding: 8px 10px;
+        font-size: 12px;
+        font-weight: 800;
+        box-shadow: 2px 2px 0 #1a1714;
+        transition: transform 0.1s ease;
+      }
+      button:hover { transform: translate(-1px, -1px); }
+      button.primary { background: #d42b20; color: #fffbf0; width: 100%; margin-top: 8px; }
+      button.blue { background: #1a56a0; color: #fffbf0; }
+      button.yellow { background: #f0bc1e; color: #1a1714; }
+      input {
+        width: 100%;
+        border: 2px solid #1a1714;
+        background: #fffbf0;
+        padding: 7px 8px;
+        font-size: 12px;
+        margin-bottom: 8px;
+      }
+      .note { font-size: 11px; color: #78705f; line-height: 1.4; }
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <div class="brand"><span class="mark">▼</span> HOLEN</div>
+      <span id="status-badge" class="badge warn">Not linked</span>
+    </div>
+
+    <div id="yt-section" class="card" style="display: none;">
+      <div class="label">Current YouTube Tab</div>
+      <div id="yt-title" class="title"></div>
+      <div class="grid">
+        <button class="blue" data-format="best">4K / Best</button>
+        <button data-format="1080p">1080p MP4</button>
+        <button data-format="720p">720p MP4</button>
+        <button class="yellow" data-format="mp3">MP3 Audio</button>
+      </div>
+      <button id="open-inspect" class="primary">Open in HOLEN →</button>
+    </div>
+
+    <div id="idle-section" class="card">
+      <div class="label">Ready on YouTube</div>
+      <p class="note" style="margin-bottom: 10px;">
+        Open any YouTube video or playlist to grab it in 1 click, or open the HOLEN web app directly.
+      </p>
+      <button id="open-app" class="primary" style="margin-top: 0;">Open HOLEN Website →</button>
+    </div>
+
+    <div class="card" style="margin-bottom: 0;">
+      <div class="label">Connected HOLEN URL</div>
+      <input id="origin-input" type="url" placeholder="https://holen.pages.dev" />
+      <button id="save-origin" style="width: 100%;">Save URL</button>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

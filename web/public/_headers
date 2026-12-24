@@ -1,0 +1,16 @@
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+
+/holen-bridge.user.js
+  Content-Type: text/javascript; charset=utf-8
+  Cache-Control: no-cache
+
+/holen-extension.zip
+  Content-Type: application/zip
+  Content-Disposition: attachment; filename="holen-extension.zip"
+  Cache-Control: no-cache
+
+/setup-guide.mp4
+  Content-Type: video/mp4
+  Cache-Control: public, max-age=3600
