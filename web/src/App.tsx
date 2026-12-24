@@ -116,6 +116,7 @@ export default function App() {
   const handledAutoRef = useRef(false);
 
   const onAndroid = useMemo(() => /Android/i.test(navigator.userAgent), []);
+  const isEmbed = useMemo(() => new URLSearchParams(window.location.search).get("embed") === "1", []);
   const storeInfo = useMemo(() => getStoreLink(), []);
 
   const chatGptAuditUrl = useMemo(() => {
@@ -378,6 +379,95 @@ export default function App() {
 
   const outdatedBridge = bridge.connected && bridge.mode === "userscript" && isBridgeOutdated(bridge.version);
   const needsSetup = !bridge.connected || showSetup;
+
+  // Compact inline popup mode (?embed=1) rendered directly inside YouTube!
+  if (isEmbed) {
+    return (
+      <main className="embed-shell">
+        {analyzing && (
+          <div className="embed-video-row" style={{ justifyContent: "center", padding: "24px 12px", fontWeight: 800 }}>
+            <Loader2 size={16} className="spin" /> Loading video sizes…
+          </div>
+        )}
+
+        {errorMsg && (
+          <div className="alert" style={{ marginTop: 0 }}>
+            <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+            <span>{errorMsg}</span>
+          </div>
+        )}
+
+        {videoMeta && (
+          <>
+            <div className="embed-video-row">
+              <img className="embed-thumb" src={videoMeta.thumbnail} alt="" />
+              <div style={{ minWidth: 0 }}>
+                <div className="embed-title">{videoMeta.title}</div>
+                <div className="embed-sub">
+                  {videoMeta.uploader}
+                  {videoMeta.duration > 0 ? ` · ${fmtDuration(videoMeta.duration)}` : ""}
+                </div>
+              </div>
+            </div>
+
+            <div className="embed-formats">
+              {videoMeta.options.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className="embed-fmt-btn"
+                  disabled={!opt.available}
+                  onClick={() => void startVideoDownload(videoMeta, opt.id)}
+                >
+                  <span>{SIMPLE_LABELS[opt.id]}</span>
+                  <span className="embed-fmt-right">
+                    {opt.estimatedBytes && <span className="embed-size-tag">{fmtBytes(opt.estimatedBytes)}</span>}
+                    <Download size={14} />
+                  </span>
+                </button>
+              ))}
+            </div>
+          </>
+        )}
+
+        {jobs.length > 0 && (
+          <div className="queue-list">
+            {jobs.slice(0, 3).map((job) => (
+              <div key={job.id} className="job-card" style={{ gridTemplateColumns: "1fr auto", padding: "8px 10px" }}>
+                <div style={{ minWidth: 0 }}>
+                  <div className="job-meta" style={{ color: "var(--ink)" }}>
+                    {job.formatLabel} · {job.detail}
+                  </div>
+                  <div className="progress-track">
+                    <div
+                      className={`progress-fill ${job.status === "done" ? "done" : job.status === "error" ? "error" : ""}`}
+                      style={{ width: `${job.progress}%` }}
+                    />
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: "4px" }}>
+                  {(job.status === "downloading" || job.status === "muxing") && (
+                    <button type="button" className="btn btn-sm" onClick={() => controllersRef.current.get(job.id)?.abort()}>
+                      <X size={13} />
+                    </button>
+                  )}
+                  {job.status === "done" && job.blobBytes && job.filename && job.mimeType && (
+                    <button
+                      type="button"
+                      className="btn btn-green btn-sm"
+                      onClick={() => saveBytesToDisk(job.blobBytes!, job.filename!, job.mimeType!)}
+                    >
+                      <Download size={13} />
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </main>
+    );
+  }
 
   return (
     <main className="shell">

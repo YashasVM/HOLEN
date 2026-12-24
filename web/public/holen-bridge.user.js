@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         HOLEN — Fast Browser Downloader Bridge
 // @namespace    https://github.com/YashasVM/HOLEN
-// @version      1.0.2
+// @version      1.1.0
 // @updateURL    https://holen.yash0.in/holen-bridge.user.js
 // @downloadURL  https://holen.yash0.in/holen-bridge.user.js
-// @description  100% serverless, on-device YouTube downloader bridge for HOLEN. Full-speed direct browser downloads with zero backend.
+// @description  100% serverless, on-device YouTube downloader bridge + inline YouTube popup for HOLEN.
 // @author       YashasVM
 // @match        https://*/*
 // @match        http://localhost/*
@@ -19,7 +19,6 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
-// @grant        GM_openInTab
 // @grant        unsafeWindow
 // @run-at       document-start
 // ==/UserScript==
@@ -27,7 +26,8 @@
 (function () {
   "use strict";
 
-  const VERSION = "1.0.2";
+  const VERSION = "1.1.0";
+  const DEFAULT_ORIGIN = "https://holen.yash0.in";
   const pageWin = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
   const ALLOWED_HOST_PATTERNS = [
     /^([a-z0-9-]+\.)?youtube\.com$/i,
@@ -76,7 +76,7 @@
     }
   }
 
-  /* ── Part 1: HOLEN Web App Bridge ─────────────────────────────── */
+  /* ── Part 1: HOLEN Web App Bridge (works in full tab AND inline YouTube iframe!) ── */
   function isHolenPage() {
     const meta = document.querySelector('meta[name="holen-app"]');
     return meta && meta.getAttribute("content") === "serverless-v1";
@@ -99,14 +99,16 @@
     if (!isHolenPage()) return;
 
     try {
-      GM_setValue("holenOrigin", window.location.origin);
+      // Only update saved origin when opened directly (top frame)
+      if (window.top === window.self) {
+        GM_setValue("holenOrigin", window.location.origin);
+      }
     } catch {
       // Ignore storage errors
     }
 
     announceReady();
 
-    // Listen on pageWin so Tampermonkey/Violentmonkey sandbox proxy mismatch never drops messages
     pageWin.addEventListener("message", async (event) => {
       if (event.origin !== window.location.origin) return;
       if (event.source !== pageWin && event.source !== window) return;
@@ -207,16 +209,123 @@
     });
   }
 
-  /* ── Part 2: YouTube "▼ HOLEN" 1-Click Button ─────────────────── */
-  function activateYouTubeButton() {
+  /* ── Part 2: YouTube Inline "▼ HOLEN" Button + Floating Popup (NO redirect!) ── */
+  function activateYouTubeInlinePopup() {
+    if (window.top !== window.self) return;
     if (!/(^|\.)youtube\.com$/i.test(window.location.hostname)) return;
+
     const BTN_ID = "holen-yt-download-btn";
+    const POPUP_ID = "holen-yt-inline-popup";
+
+    function getHolenOrigin() {
+      try {
+        return GM_getValue("holenOrigin", DEFAULT_ORIGIN) || DEFAULT_ORIGIN;
+      } catch {
+        return DEFAULT_ORIGIN;
+      }
+    }
+
+    function closePopup() {
+      const existing = document.getElementById(POPUP_ID);
+      if (existing) existing.remove();
+    }
+
+    function togglePopup() {
+      const existing = document.getElementById(POPUP_ID);
+      if (existing) {
+        existing.remove();
+        return;
+      }
+
+      const origin = getHolenOrigin();
+      const target = new URL(origin);
+      target.searchParams.set("embed", "1");
+      target.searchParams.set("url", window.location.href);
+
+      const panel = document.createElement("div");
+      panel.id = POPUP_ID;
+      Object.assign(panel.style, {
+        position: "fixed",
+        right: "20px",
+        bottom: "20px",
+        width: "372px",
+        maxWidth: "calc(100vw - 28px)",
+        height: "410px",
+        maxHeight: "calc(100vh - 40px)",
+        zIndex: "2147483647",
+        background: "#f5efe0",
+        border: "3px solid #1a1714",
+        boxShadow: "6px 6px 0 #1a1714",
+        display: "flex",
+        flexDirection: "column",
+        overflow: "hidden",
+      });
+
+      const bar = document.createElement("div");
+      Object.assign(bar.style, {
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        padding: "8px 12px",
+        background: "#1a1714",
+        color: "#fffbf0",
+        fontFamily: "system-ui, -apple-system, sans-serif",
+        fontSize: "13px",
+        fontWeight: "900",
+        letterSpacing: "0.06em",
+        flexShrink: "0",
+      });
+
+      const title = document.createElement("span");
+      title.textContent = "▼ HOLEN · PICK QUALITY";
+
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.textContent = "✕";
+      closeBtn.title = "Close HOLEN";
+      Object.assign(closeBtn.style, {
+        background: "#d42b20",
+        color: "#fffbf0",
+        border: "1.5px solid #fffbf0",
+        width: "24px",
+        height: "24px",
+        fontSize: "13px",
+        fontWeight: "900",
+        cursor: "pointer",
+        lineHeight: "1",
+      });
+      closeBtn.addEventListener("click", closePopup);
+
+      bar.appendChild(title);
+      bar.appendChild(closeBtn);
+
+      const frame = document.createElement("iframe");
+      frame.src = target.toString();
+      frame.title = "HOLEN Downloader";
+      Object.assign(frame.style, {
+        width: "100%",
+        flex: "1",
+        border: "none",
+        background: "#f5efe0",
+      });
+
+      panel.appendChild(bar);
+      panel.appendChild(frame);
+      document.body.appendChild(panel);
+    }
+
+    // Allow iframe inside popup to request close
+    pageWin.addEventListener("message", (event) => {
+      if (event.data && event.data.source === "holen-embed" && event.data.type === "CLOSE") {
+        closePopup();
+      }
+    });
 
     function buildButton() {
       const btn = document.createElement("button");
       btn.id = BTN_ID;
       btn.type = "button";
-      btn.title = "Download with HOLEN";
+      btn.title = "Download right here with HOLEN";
       btn.textContent = "▼ HOLEN";
       Object.assign(btn.style, {
         display: "inline-flex",
@@ -237,20 +346,10 @@
         flexShrink: "0",
       });
 
-      btn.addEventListener("click", () => {
-        const origin = GM_getValue("holenOrigin", "");
-        if (!origin) {
-          alert("Open your HOLEN website once so the plugin remembers its URL.");
-          return;
-        }
-        const target = new URL(origin);
-        target.searchParams.set("url", window.location.href);
-        target.searchParams.set("auto", "1");
-        if (typeof GM_openInTab === "function") {
-          GM_openInTab(target.toString(), { active: true });
-        } else {
-          window.open(target.toString(), "_blank", "noopener");
-        }
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        togglePopup();
       });
       return btn;
     }
@@ -267,7 +366,10 @@
 
     const observer = new MutationObserver(() => inject());
     observer.observe(document.documentElement, { childList: true, subtree: true });
-    window.addEventListener("yt-navigate-finish", () => setTimeout(inject, 300));
+    window.addEventListener("yt-navigate-finish", () => {
+      closePopup();
+      setTimeout(inject, 300);
+    });
     setTimeout(inject, 800);
   }
 
@@ -276,12 +378,12 @@
       "DOMContentLoaded",
       () => {
         activateHolenApp();
-        activateYouTubeButton();
+        activateYouTubeInlinePopup();
       },
       { once: true }
     );
   } else {
     activateHolenApp();
-    activateYouTubeButton();
+    activateYouTubeInlinePopup();
   }
 })();
