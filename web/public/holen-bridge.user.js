@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         HOLEN — Fast Browser Downloader Bridge
 // @namespace    https://github.com/YashasVM/HOLEN
-// @version      1.4.0
+// @version      1.5.0
 // @updateURL    https://holen.yash0.in/holen-bridge.user.js
 // @downloadURL  https://holen.yash0.in/holen-bridge.user.js
-// @description  100% serverless, on-device YouTube downloader bridge + resizable inline YouTube popup, dark sync & live progress toast.
+// @description  100% serverless, on-device YouTube downloader bridge + resizable inline YouTube popup, minimize tab, auto-hide & live update alerts.
 // @author       YashasVM
 // @match        https://*/*
 // @match        http://localhost/*
@@ -16,6 +16,8 @@
 // @connect      googlevideo.com
 // @connect      ytimg.com
 // @connect      i.ytimg.com
+// @connect      holen.yash0.in
+// @connect      holen-web.yvm.workers.dev
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -26,7 +28,7 @@
 (function () {
   "use strict";
 
-  const VERSION = "1.4.0";
+  const VERSION = "1.5.0";
   const DEFAULT_ORIGIN = "https://holen.yash0.in";
   const pageWin = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
   const ALLOWED_HOST_PATTERNS = [
@@ -206,7 +208,7 @@
     });
   }
 
-  /* ── Part 2: YouTube Centered Resizable Modal + Auto-Dark + Live Bottom-Right Progress Toast ── */
+  /* ── Part 2: YouTube Centered Resizable Modal + Minimize Tab + Auto-Hide Toast + Update Popup ── */
   function activateYouTubeInlinePopup() {
     if (window.top !== window.self) return;
     if (!/(^|\.)youtube\.com$/i.test(window.location.hostname)) return;
@@ -215,11 +217,18 @@
     const POPUP_ID = "holen-yt-inline-popup";
     const BACKDROP_ID = "holen-yt-backdrop";
     const TOAST_ID = "holen-yt-progress-toast";
+    const MINI_ID = "holen-yt-mini-tab";
+    const UPDATE_ID = "holen-yt-update-toast";
+    const UPDATE_CHECK_INTERVAL_MS = 3 * 60 * 60 * 1000; // 3 hours
 
     let isDownloadActive = false;
     let isModalVisible = false;
+    let isMinimizedIdle = false;
     let currentVideoUrl = "";
     let activeJobId = "";
+    let toastHideTimer = null;
+    let toastRemoveTimer = null;
+    const autoClosedJobIds = new Set();
 
     function getHolenOrigin() {
       try {
@@ -227,6 +236,16 @@
       } catch {
         return DEFAULT_ORIGIN;
       }
+    }
+
+    function compareVersions(a, b) {
+      const pa = String(a || "0").split(".").map((n) => parseInt(n, 10) || 0);
+      const pb = String(b || "0").split(".").map((n) => parseInt(n, 10) || 0);
+      for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+        const diff = (pa[i] || 0) - (pb[i] || 0);
+        if (diff !== 0) return diff;
+      }
+      return 0;
     }
 
     function getSavedSize() {
@@ -250,23 +269,100 @@
       return document.documentElement.hasAttribute("dark");
     }
 
+    function removeMiniTab() {
+      isMinimizedIdle = false;
+      document.getElementById(MINI_ID)?.remove();
+    }
+
+    function showMiniTab() {
+      if (document.getElementById(TOAST_ID)) {
+        removeMiniTab();
+        return;
+      }
+      isMinimizedIdle = true;
+      if (document.getElementById(MINI_ID)) return;
+      const dark = isYouTubeDark();
+
+      const pill = document.createElement("div");
+      pill.id = MINI_ID;
+      Object.assign(pill.style, {
+        position: "fixed",
+        right: "20px",
+        bottom: "20px",
+        zIndex: "2147483646",
+        display: "inline-flex",
+        alignItems: "center",
+        gap: "10px",
+        padding: "10px 14px",
+        background: dark ? "#1b1a20" : "#fffbf0",
+        color: dark ? "#f5efe0" : "#1a1714",
+        border: `3px solid ${dark ? "#f5efe0" : "#1a1714"}`,
+        boxShadow: dark ? "5px 5px 0 #000000" : "5px 5px 0 #1a1714",
+        fontFamily: "system-ui, -apple-system, sans-serif",
+        fontSize: "13px",
+        fontWeight: "900",
+        letterSpacing: "0.05em",
+        cursor: "pointer",
+        userSelect: "none",
+      });
+
+      const label = document.createElement("span");
+      label.textContent = "▼ HOLEN · Restore ↗";
+
+      const closeMini = document.createElement("button");
+      closeMini.type = "button";
+      closeMini.textContent = "✕";
+      closeMini.title = "Close HOLEN";
+      Object.assign(closeMini.style, {
+        background: "#d42b20",
+        color: "#fffbf0",
+        border: "1.5px solid #1a1714",
+        width: "22px",
+        height: "22px",
+        fontSize: "12px",
+        fontWeight: "900",
+        cursor: "pointer",
+        lineHeight: "1",
+      });
+      closeMini.addEventListener("click", (e) => {
+        e.stopPropagation();
+        destroyModal();
+      });
+
+      pill.appendChild(label);
+      pill.appendChild(closeMini);
+      pill.addEventListener("click", () => showModal());
+      document.body.appendChild(pill);
+    }
+
     function destroyModal() {
       isModalVisible = false;
       isDownloadActive = false;
+      removeMiniTab();
       document.getElementById(POPUP_ID)?.remove();
       document.getElementById(BACKDROP_ID)?.remove();
     }
 
-    function hideModal() {
+    function minimizeModal(showIdleTab) {
       const panel = document.getElementById(POPUP_ID);
       const backdrop = document.getElementById(BACKDROP_ID);
+      if (!panel) return;
+      isModalVisible = false;
+      if (backdrop) backdrop.style.display = "none";
+      panel.style.display = "none";
+      if (showIdleTab && !isDownloadActive) {
+        showMiniTab();
+      } else {
+        removeMiniTab();
+      }
+    }
+
+    function hideModal() {
       if (!isDownloadActive) {
         destroyModal();
         return;
       }
-      isModalVisible = false;
-      if (backdrop) backdrop.style.display = "none";
-      if (panel) panel.style.display = "none";
+      minimizeModal(false);
     }
 
     function cancelActiveJob() {
@@ -279,7 +375,153 @@
       } catch {}
     }
 
+    function showUpdatePopup(info) {
+      if (!info || !info.version || document.getElementById(UPDATE_ID)) return;
+      const dark = isYouTubeDark();
+      const box = document.createElement("div");
+      box.id = UPDATE_ID;
+      Object.assign(box.style, {
+        position: "fixed",
+        right: "20px",
+        bottom: document.getElementById(TOAST_ID) || document.getElementById(MINI_ID) ? "118px" : "20px",
+        width: "340px",
+        maxWidth: "calc(100vw - 32px)",
+        zIndex: "2147483647",
+        background: dark ? "#1b1a20" : "#fffbf0",
+        color: dark ? "#f5efe0" : "#1a1714",
+        border: `3px solid ${dark ? "#f5efe0" : "#1a1714"}`,
+        boxShadow: dark ? "6px 6px 0 #000000" : "6px 6px 0 #1a1714",
+        padding: "14px 16px",
+        fontFamily: "system-ui, -apple-system, sans-serif",
+      });
+
+      const head = document.createElement("div");
+      Object.assign(head.style, {
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: "8px",
+        marginBottom: "6px",
+      });
+
+      const title = document.createElement("div");
+      title.textContent = `▼ HOLEN v${info.version} available`;
+      Object.assign(title.style, { fontSize: "14px", fontWeight: "900", letterSpacing: "0.02em" });
+
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.textContent = "✕";
+      closeBtn.title = "Dismiss";
+      Object.assign(closeBtn.style, {
+        background: "transparent",
+        color: dark ? "#f5efe0" : "#1a1714",
+        border: "none",
+        fontSize: "14px",
+        fontWeight: "900",
+        cursor: "pointer",
+      });
+      const dismiss = () => {
+        try { GM_setValue("holenDismissedVersion", info.version); } catch {}
+        box.remove();
+      };
+      closeBtn.addEventListener("click", dismiss);
+
+      head.appendChild(title);
+      head.appendChild(closeBtn);
+
+      const desc = document.createElement("div");
+      desc.textContent = info.notes || "A newer version of HOLEN is ready (1-click update).";
+      Object.assign(desc.style, {
+        fontSize: "12.5px",
+        lineHeight: "1.4",
+        color: dark ? "#b9b1a0" : "#524c40",
+        marginBottom: "11px",
+      });
+
+      const actions = document.createElement("div");
+      Object.assign(actions.style, { display: "flex", gap: "8px", alignItems: "center" });
+
+      const updateLink = document.createElement("a");
+      updateLink.href = info.downloadUrl || `${getHolenOrigin()}/holen-bridge.user.js`;
+      updateLink.target = "_blank";
+      updateLink.rel = "noreferrer";
+      updateLink.textContent = "Update Now";
+      Object.assign(updateLink.style, {
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        padding: "7px 13px",
+        background: "#d42b20",
+        color: "#fffbf0",
+        border: `2px solid ${dark ? "#f5efe0" : "#1a1714"}`,
+        boxShadow: "2px 2px 0 #1a1714",
+        fontSize: "12.5px",
+        fontWeight: "900",
+        textDecoration: "none",
+        cursor: "pointer",
+      });
+      updateLink.addEventListener("click", () => {
+        try { GM_setValue("holenDismissedVersion", info.version); } catch {}
+        setTimeout(() => box.remove(), 300);
+      });
+
+      const laterBtn = document.createElement("button");
+      laterBtn.type = "button";
+      laterBtn.textContent = "Later";
+      Object.assign(laterBtn.style, {
+        padding: "7px 11px",
+        background: "transparent",
+        color: dark ? "#f5efe0" : "#1a1714",
+        border: `2px solid ${dark ? "#f5efe0" : "#1a1714"}`,
+        fontSize: "12.5px",
+        fontWeight: "800",
+        cursor: "pointer",
+      });
+      laterBtn.addEventListener("click", dismiss);
+
+      actions.appendChild(updateLink);
+      actions.appendChild(laterBtn);
+      box.appendChild(head);
+      box.appendChild(desc);
+      box.appendChild(actions);
+      document.body.appendChild(box);
+    }
+
+    async function checkForUpdateOnYouTube() {
+      try {
+        const lastCheck = Number(GM_getValue("holenLastUpdateCheck", 0) || 0);
+        const now = Date.now();
+        if (lastCheck && now - lastCheck < UPDATE_CHECK_INTERVAL_MS) {
+          const cachedRaw = GM_getValue("holenCachedVersionInfo", "");
+          if (cachedRaw) {
+            const cached = JSON.parse(cachedRaw);
+            const dismissed = GM_getValue("holenDismissedVersion", "");
+            if (cached?.version && compareVersions(cached.version, VERSION) > 0 && dismissed !== cached.version) {
+              showUpdatePopup(cached);
+            }
+          }
+          return;
+        }
+        GM_setValue("holenLastUpdateCheck", now);
+        const res = await gmRequest({
+          method: "GET",
+          url: `${getHolenOrigin()}/version.json?t=${now}`,
+          responseType: "text",
+          timeout: 10000,
+        });
+        if (!res || res.status < 200 || res.status >= 300) return;
+        const info = JSON.parse(res.responseText);
+        if (!info || !info.version) return;
+        GM_setValue("holenCachedVersionInfo", JSON.stringify(info));
+        const dismissed = GM_getValue("holenDismissedVersion", "");
+        if (compareVersions(info.version, VERSION) > 0 && dismissed !== info.version) {
+          showUpdatePopup(info);
+        }
+      } catch {}
+    }
+
     function showModal() {
+      removeMiniTab();
       const existing = document.getElementById(POPUP_ID);
       const backdrop = document.getElementById(BACKDROP_ID);
       if (existing && backdrop && currentVideoUrl === window.location.href) {
@@ -358,6 +600,30 @@
       const titleEl = document.createElement("span");
       titleEl.textContent = "▼ HOLEN · PICK QUALITY";
 
+      const btnGroup = document.createElement("div");
+      Object.assign(btnGroup.style, { display: "flex", alignItems: "center", gap: "7px" });
+
+      const minBtn = document.createElement("button");
+      minBtn.type = "button";
+      minBtn.setAttribute("data-modal-minimize", "1");
+      minBtn.textContent = "—";
+      minBtn.title = "Minimize";
+      Object.assign(minBtn.style, {
+        background: "#332e2a",
+        color: "#fffbf0",
+        border: "2px solid #fffbf0",
+        width: "28px",
+        height: "28px",
+        fontSize: "14px",
+        fontWeight: "900",
+        cursor: "pointer",
+        lineHeight: "1",
+      });
+      minBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        minimizeModal(true);
+      });
+
       const closeBtn = document.createElement("button");
       closeBtn.type = "button";
       closeBtn.textContent = "✕";
@@ -378,8 +644,10 @@
         hideModal();
       });
 
+      btnGroup.appendChild(minBtn);
+      btnGroup.appendChild(closeBtn);
       bar.appendChild(titleEl);
-      bar.appendChild(closeBtn);
+      bar.appendChild(btnGroup);
 
       const frame = document.createElement("iframe");
       frame.src = target.toString();
@@ -406,7 +674,7 @@
       });
 
       bar.addEventListener("pointerdown", (e) => {
-        if (e.target === closeBtn) return;
+        if (e.target === closeBtn || e.target === minBtn) return;
         e.preventDefault();
         bar.style.cursor = "grabbing";
         frame.style.pointerEvents = "none";
@@ -459,11 +727,45 @@
       document.body.appendChild(panel);
     }
 
+    function clearToastTimers() {
+      if (toastHideTimer) { clearTimeout(toastHideTimer); toastHideTimer = null; }
+      if (toastRemoveTimer) { clearTimeout(toastRemoveTimer); toastRemoveTimer = null; }
+    }
+
+    function scheduleToastAutoHide(delayMs) {
+      clearToastTimers();
+      toastHideTimer = setTimeout(() => {
+        if (isDownloadActive) return;
+        const t = document.getElementById(TOAST_ID);
+        if (t) {
+          t.style.opacity = "0";
+          t.style.transform = "translateY(12px)";
+          toastRemoveTimer = setTimeout(() => {
+            if (!isDownloadActive) {
+              t.remove();
+              if (!isModalVisible && !isMinimizedIdle) destroyModal();
+            }
+          }, 360);
+        } else if (!isModalVisible && !isMinimizedIdle) {
+          destroyModal();
+        }
+      }, delayMs);
+    }
+
     function updateProgressToast(job) {
       if (!job) return;
       activeJobId = job.id || "";
       isDownloadActive = job.status === "downloading" || job.status === "muxing";
       const dark = isYouTubeDark();
+
+      // Belt-and-suspenders auto-hide: ensure modal closes once per new download job
+      if (isDownloadActive && isModalVisible && job.id && !autoClosedJobIds.has(job.id)) {
+        autoClosedJobIds.add(job.id);
+        minimizeModal(false);
+      }
+
+      // Remove idle mini tab while progress toast is shown
+      removeMiniTab();
 
       let toast = document.getElementById(TOAST_ID);
       if (!toast) {
@@ -483,6 +785,9 @@
           padding: "13px 15px",
           fontFamily: "system-ui, -apple-system, sans-serif",
           cursor: "pointer",
+          opacity: "1",
+          transform: "translateY(0)",
+          transition: "opacity 0.35s ease, transform 0.35s ease",
         });
 
         const topRow = document.createElement("div");
@@ -541,7 +846,9 @@
         });
         dismiss.addEventListener("click", (e) => {
           e.stopPropagation();
+          clearToastTimers();
           toast.remove();
+          if (!isDownloadActive && !isModalVisible) destroyModal();
         });
 
         topRow.appendChild(heading);
@@ -582,6 +889,12 @@
         document.body.appendChild(toast);
       }
 
+      if (isDownloadActive) {
+        clearToastTimers();
+        toast.style.opacity = "1";
+        toast.style.transform = "translateY(0)";
+      }
+
       const titleNode = toast.querySelector("[data-toast-title]");
       const metaNode = toast.querySelector("[data-toast-meta]");
       const fillNode = toast.querySelector("[data-toast-fill]");
@@ -596,10 +909,13 @@
           job.status === "done" ? "#268a5b" : job.status === "error" || job.status === "canceled" ? "#d42b20" : "#1a56a0";
       }
 
-      if (!isDownloadActive && !isModalVisible) {
-        setTimeout(() => {
-          if (!isDownloadActive && !isModalVisible) destroyModal();
-        }, 5000);
+      // Automatically hide the bottom-right progress toast after finishing
+      if (job.status === "done") {
+        scheduleToastAutoHide(3500);
+      } else if (job.status === "canceled") {
+        scheduleToastAutoHide(2000);
+      } else if (job.status === "error") {
+        scheduleToastAutoHide(8000);
       }
     }
 
@@ -609,9 +925,9 @@
       if (msg.type === "CLOSE") {
         hideModal();
       } else if (msg.type === "STARTED") {
-        // Auto-close centered modal as soon as download starts so bottom-right bar takes over!
         isDownloadActive = true;
-        hideModal();
+        if (msg.id) autoClosedJobIds.add(msg.id);
+        minimizeModal(false);
       } else if (msg.type === "JOB_PROGRESS" && msg.job) {
         updateProgressToast(msg.job);
       }
@@ -694,6 +1010,7 @@
       setTimeout(inject, 300);
     });
     setTimeout(inject, 800);
+    setTimeout(() => void checkForUpdateOnYouTube(), 2500);
   }
 
   if (document.readyState === "loading") {

@@ -254,7 +254,7 @@ export default function App() {
       if (isEmbed && window.parent !== window) {
         setTimeout(() => {
           window.parent.postMessage({ source: "holen-embed", type: "STARTED", id: jobId }, "*");
-        }, 280);
+        }, 60);
       }
 
       // Fetch cover artwork JPEG in parallel for MP3 / M4A metadata tags (best-effort)
@@ -546,6 +546,36 @@ export default function App() {
                 Open Full Page <ExternalLink size={13} />
               </a>
             </div>
+          </div>
+        )}
+
+        {bridge.connected && outdatedBridge && (
+          <div
+            className="embed-video-row"
+            style={{
+              justifyContent: "space-between",
+              gap: "10px",
+              padding: "11px 13px",
+              background: "color-mix(in srgb, var(--yellow) 26%, var(--surface))",
+            }}
+          >
+            <div style={{ minWidth: 0 }}>
+              <strong style={{ display: "block", fontSize: "14px" }}>
+                Update available: HOLEN v{MIN_BRIDGE_VERSION}
+              </strong>
+              <span style={{ fontSize: "12.5px", color: "var(--muted)" }}>
+                You&apos;re on v{bridge.version || "1.0"} — 1-click update for auto-hide, minimize tab &amp; YouTube update popups.
+              </span>
+            </div>
+            <a
+              className="btn btn-red btn-sm"
+              style={{ flexShrink: 0 }}
+              href="/holen-bridge.user.js"
+              target="_blank"
+              rel="noreferrer"
+            >
+              <Download size={13} /> Update
+            </a>
           </div>
         )}
 
