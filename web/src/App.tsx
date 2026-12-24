@@ -530,6 +530,24 @@ export default function App() {
             </button>
           </form>
 
+          <div style={{ marginTop: "9px", fontSize: "12px", color: "var(--muted)", fontWeight: 600 }}>
+            Or click the red{" "}
+            <span
+              style={{
+                display: "inline-block",
+                padding: "0 6px",
+                background: "var(--red)",
+                color: "var(--surface)",
+                border: "1.5px solid var(--ink)",
+                fontWeight: 900,
+                fontSize: "11px",
+              }}
+            >
+              ▼ HOLEN
+            </span>{" "}
+            button directly under any YouTube video.
+          </div>
+
           {errorMsg && (
             <div className="alert" role="alert">
               <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: "1px" }} />
@@ -545,8 +563,8 @@ export default function App() {
           <div className="setup-head">
             <h1>2-click setup (no Developer Mode)</h1>
             <p>
-              HOLEN runs directly in your browser with zero server. Add the official helper once so your browser can
-              download straight from YouTube at full speed.
+              HOLEN runs directly in your browser with zero server—and adds a direct{" "}
+              <strong>▼ HOLEN</strong> button right underneath every YouTube video.
             </p>
           </div>
 
