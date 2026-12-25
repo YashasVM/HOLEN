@@ -243,12 +243,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleAllEntries() {
         val playlist = mutableAnalysis.value as? SourceAnalysis.Playlist ?: return
-        val selectable = playlist.entries.map { it.id }.toSet()
+        val selectable = playlist.entries.take(YtDlpEngine.PLAYLIST_QUEUE_LIMIT).map { it.id }.toSet()
         mutableSelectedEntries.value =
-            if (selectable.all { it in mutableSelectedEntries.value }) emptySet() else selectable
+            if (mutableSelectedEntries.value.isNotEmpty()) emptySet() else selectable
     }
 
+    private var queueing = false
+
     fun queue() {
+        if (queueing) return
         val preview = mutableAnalysis.value ?: return
         if (preview is SourceAnalysis.Playlist &&
             mutableSelectedEntries.value.size > YtDlpEngine.PLAYLIST_QUEUE_LIMIT
@@ -265,55 +268,61 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             mutableError.value = "Acknowledge the download-rights notice first."
             return
         }
-        viewModelScope.launch {
-            if (!withContext(Dispatchers.IO) { outputStore.hasValidTreeGrant() }) {
-                mutableFolderGranted.value = false
-                mutableError.value = "Choose a download folder first."
-                return@launch
-            }
-            mutableBusy.value = true
-            val now = System.currentTimeMillis()
-            val jobs = when (preview) {
-                is SourceAnalysis.DirectFile -> listOf(
-                    preview.toJob(
-                        id = UUID.randomUUID().toString(),
-                        createdAt = now,
-                    ),
-                )
-                is SourceAnalysis.Media -> listOf(
-                    preview.toJob(
+        val now = System.currentTimeMillis()
+        val jobs = when (preview) {
+            is SourceAnalysis.DirectFile -> listOf(
+                preview.toJob(
+                    id = UUID.randomUUID().toString(),
+                    createdAt = now,
+                ),
+            )
+            is SourceAnalysis.Media -> listOf(
+                preview.toJob(
+                    id = UUID.randomUUID().toString(),
+                    format = mutableSelectedFormat.value,
+                    createdAt = now,
+                ),
+            )
+            is SourceAnalysis.Playlist -> preview.entries
+                .filter { it.id in mutableSelectedEntries.value }
+                .mapIndexed { index, entry ->
+                    entry.toJob(
                         id = UUID.randomUUID().toString(),
                         format = mutableSelectedFormat.value,
-                        createdAt = now,
-                    ),
-                )
-                is SourceAnalysis.Playlist -> preview.entries
-                    .filter { it.id in mutableSelectedEntries.value }
-                    .mapIndexed { index, entry ->
-                        entry.toJob(
-                            id = UUID.randomUUID().toString(),
-                            format = mutableSelectedFormat.value,
-                            createdAt = now + index,
-                        )
-                    }
-            }
-            if (jobs.isEmpty()) {
-                mutableError.value = "Select at least one playlist item."
-            } else {
-                runCatching {
-                    store.insert(jobs)
-                    DownloadService.wake(getApplication())
-                }.onSuccess {
+                        createdAt = now + index,
+                    )
+                }
+        }
+        if (jobs.isEmpty()) {
+            mutableError.value = "Select at least one playlist item."
+            return
+        }
+        queueing = true
+        mutableBusy.value = true
+        viewModelScope.launch {
+            try {
+                if (!withContext(Dispatchers.IO) { outputStore.hasValidTreeGrant() }) {
+                    mutableFolderGranted.value = false
+                    mutableError.value = "Choose a download folder first."
+                    return@launch
+                }
+                store.insert(jobs)
+                if (mutableAnalysis.value === preview) {
                     mutableAnalysis.value = null
                     mutableUrl.value = ""
                     mutableSelectedEntries.value = emptySet()
                     mutableError.value = null
-                    mutableQueueEvents.tryEmit(Unit)
-                }.onFailure {
-                    mutableError.value = friendlyFailure(it)
                 }
+                mutableQueueEvents.tryEmit(Unit)
+                DownloadService.wake(getApplication())
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                mutableError.value = friendlyFailure(error)
+            } finally {
+                queueing = false
+                if (analysisJob?.isActive != true) mutableBusy.value = false
             }
-            mutableBusy.value = false
         }
     }
 
@@ -369,7 +378,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (job.status == JobStatus.QUEUED) {
             viewModelScope.launch {
                 if (store.cancelIfQueued(job.id)) {
-                    outputStore.clearStaging(job.id)
+                    withContext(Dispatchers.IO) { outputStore.clearStaging(job.id) }
                 } else {
                     DownloadService.cancel(getApplication(), job.id)
                 }

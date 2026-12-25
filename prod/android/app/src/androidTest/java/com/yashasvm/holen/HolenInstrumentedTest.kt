@@ -172,13 +172,19 @@ class HolenInstrumentedTest {
                 true,
                 store.updateProgress(jobId, TransferProgress(10, 100, 1_000, 50, 18)),
             )
+            assertEquals(true, store.transition(jobId, JobStatus.FINALIZING, resetProgress = true))
+            assertEquals(0, store.get(jobId)?.progress)
+            val copy = TransferProgress(45, 450, 1_000, null, null)
+            assertEquals(false, store.updateProgress(jobId, copy))
+            assertEquals(true, store.updateProgress(jobId, copy, JobStatus.FINALIZING))
             assertEquals(true, store.cancelActive(jobId))
+            assertEquals(false, store.updateProgress(jobId, copy, JobStatus.FINALIZING))
             assertEquals(
                 false,
                 store.updateProgress(jobId, TransferProgress(90, 900, 1_000, 50, 2)),
             )
             assertEquals(JobStatus.CANCELLED, store.get(jobId)?.status)
-            assertEquals(10, store.get(jobId)?.progress)
+            assertEquals(45, store.get(jobId)?.progress)
         } finally {
             store.remove(jobId)
         }

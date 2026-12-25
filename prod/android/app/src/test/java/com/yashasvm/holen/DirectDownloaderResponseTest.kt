@@ -77,4 +77,23 @@ class DirectDownloaderResponseTest {
             ),
         )
     }
+
+    @Test
+    fun httpErrorsPreservePartialFileForRetryPolicy() {
+        for (code in listOf(403, 408, 429, 500, 503)) {
+            assertFalse(DirectDownloader.shouldRestartAfterResume(512, true, code, null))
+        }
+    }
+
+    @Test
+    fun resumeRequiresConsistentRangeLengthAndValidator() {
+        for (range in listOf("bytes 512-511/512", "bytes 512-600/1024", "bytes 512-1024/1024",
+            "bytes 512-1023/*", "bad bytes 512-1023/1024")) {
+            assertFalse(range, DirectDownloader.shouldAppend(512, 206, range))
+        }
+        val range = "bytes 512-1023/1024"
+        assertTrue(DirectDownloader.shouldRestartAfterResume(512, true, 206, range, 511))
+        assertTrue(DirectDownloader.shouldRestartAfterResume(512, true, 206, range, 512, "\"a\"", "\"b\""))
+        assertFalse(DirectDownloader.shouldRestartAfterResume(512, true, 206, range, 512, "\"a\""))
+    }
 }

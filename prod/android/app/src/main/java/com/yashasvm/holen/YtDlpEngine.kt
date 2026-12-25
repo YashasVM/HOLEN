@@ -321,8 +321,9 @@ class YtDlpEngine private constructor(private val context: Context) {
                             wrapperEta = wrapperEta,
                             previous = lastProgress,
                         )
-                        if (progress != null && (now - lastUpdate >= 250 || progress.percent >= 100)) {
-                            if (progress != lastProgress || progress.percent >= 100) {
+                        if (progress != null && (now - lastUpdate >= 250 || progress.percent >= 100 ||
+                                progress.activityLabel != lastProgress?.activityLabel)) {
+                            if (progress != lastProgress) {
                                 onProgress(progress)
                             }
                             lastProgress = progress
@@ -496,7 +497,8 @@ class YtDlpEngine private constructor(private val context: Context) {
         val preview = buildList {
             for (index in 0 until minOf(entries.length(), limit)) {
                 val item = entries.optJSONObject(index) ?: continue
-                val id = item.optString("id").ifBlank { index.toString() }
+                // A playlist may contain the same media more than once.
+                val id = "$index:${item.optString("id")}"
                 val candidate = item.optString("webpage_url")
                     .ifBlank { item.optString("url") }
                 if (!candidate.startsWith("https://")) continue

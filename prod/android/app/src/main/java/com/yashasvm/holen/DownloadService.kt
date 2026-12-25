@@ -134,9 +134,11 @@ class DownloadService : Service() {
             store.cancelActive(id)
             processorMutex.withLock {
                 if (id !in activeJobIds) {
-                    outputStore.clearStaging(id)
+                    if (store.get(id)?.status == JobStatus.CANCELLED) outputStore.clearStaging(id)
                     cancelledIds -= id
                 }
+                // Cancel also gets a startId, so an older queue wake cannot stop us.
+                if (stopSelfResult(startId)) stopForeground(STOP_FOREGROUND_REMOVE)
             }
         }
     }
@@ -197,7 +199,7 @@ class DownloadService : Service() {
                     progressWriter.report(progress)
                     updateNotification(job, progress)
                 }
-            }.also(StagingProgressSampler::start)
+            }.also { if (directDownloader == null) it.start() }
             val staged = try {
                 val reportProgress: (TransferProgress) -> Unit = { progress ->
                     stagingProgress.observeExtractor(progress)
@@ -222,13 +224,20 @@ class DownloadService : Service() {
             }
             progressWriter.finish()
             check(!shouldAbort(job.id)) { "Download cancelled" }
-            store.transition(job.id, JobStatus.FINALIZING)
+            store.transition(job.id, JobStatus.FINALIZING, resetProgress = true)
+            val saving = job.copy(status = JobStatus.FINALIZING)
             updateNotification(
-                job.copy(status = JobStatus.FINALIZING),
-                TransferProgress(99, staged.file.length(), staged.file.length(), null, null),
+                saving,
+                TransferProgress(0, 0, staged.file.length(), null, null),
                 force = true,
             )
-            val published = outputStore.publish(job.id, staged) { shouldAbort(job.id) }
+            val published = outputStore.publish(job.id, staged, onCopy = { progress ->
+                runCatching {
+                    if (store.updateProgress(job.id, progress, JobStatus.FINALIZING)) {
+                        updateNotification(saving, progress)
+                    }
+                }
+            }) { shouldAbort(job.id) }
             publishedOutput = published
             check(!shouldAbort(job.id)) { "Download cancelled" }
             val completionRows = store.complete(
@@ -238,16 +247,12 @@ class DownloadService : Service() {
                 published.mimeType,
                 published.byteCount,
             )
-            if (completionRows == 0) {
-                val deleted = runCatching { outputStore.deleteDocument(published.uri) }
-                    .getOrDefault(false)
-                if (deleted) outputStore.confirmPublication(job.id)
-                error("Download cancelled")
-            }
-            outputStore.confirmPublication(job.id)
-            authenticationStore.clear(job.id)
-            runCatching { showCompletionNotification(job, published) }
+            check(completionRows != 0) { "Download cancelled" }
+            // Once committed, cleanup failures must never delete the user's saved file.
             publishedOutput = null
+            runCatching { outputStore.confirmPublication(job.id) }
+            runCatching { authenticationStore.clear(job.id) }
+            runCatching { showCompletionNotification(job, published) }
         } catch (error: Throwable) {
             publishedOutput?.let {
                 val deleted = runCatching { outputStore.deleteDocument(it.uri) }
@@ -326,12 +331,13 @@ class DownloadService : Service() {
         val primary: NotificationState
         val activeCount: Int
         synchronized(notificationUpdateLock) {
+            val activityChanged = notificationStates[job.id]?.progress?.activityLabel != progress.activityLabel
             notificationStates[job.id] = NotificationState(job, progress)
-            if (primaryNotificationJobId == null || primaryNotificationJobId !in activeJobIds) {
+            if (primaryNotificationJobId?.let { it in activeJobIds } != true) {
                 primaryNotificationJobId = activeJobIds.firstOrNull() ?: job.id
             }
             if (
-                !force &&
+                !force && !activityChanged &&
                 now - lastProgressNotificationAt < NOTIFICATION_UPDATE_INTERVAL_MS
             ) {
                 return
@@ -357,6 +363,8 @@ class DownloadService : Service() {
                         eta = state.progress.etaSeconds,
                         jobId = state.job.id,
                         totalBytes = state.progress.totalBytes,
+                        status = state.job.status,
+                        activityLabel = state.progress.activityLabel,
                     ),
                 )
             }
@@ -379,6 +387,8 @@ class DownloadService : Service() {
                 eta = primary.progress.etaSeconds,
                 jobId = primary.job.id.takeIf { activeCount == 1 },
                 totalBytes = primary.progress.totalBytes,
+                status = primary.job.status,
+                activityLabel = primary.progress.activityLabel,
             ),
         )
     }
@@ -414,6 +424,8 @@ class DownloadService : Service() {
                         eta = state.progress.etaSeconds,
                         jobId = state.job.id,
                         totalBytes = state.progress.totalBytes,
+                        status = state.job.status,
+                        activityLabel = state.progress.activityLabel,
                     ),
                 )
             }
@@ -437,6 +449,8 @@ class DownloadService : Service() {
                 eta = summary.progress.etaSeconds,
                 jobId = summary.job.id.takeIf { remaining.size == 1 },
                 totalBytes = summary.progress.totalBytes,
+                status = summary.job.status,
+                activityLabel = summary.progress.activityLabel,
             ),
         )
     }
@@ -451,6 +465,8 @@ class DownloadService : Service() {
         eta: Long?,
         jobId: String?,
         totalBytes: Long? = null,
+        status: JobStatus? = null,
+        activityLabel: String? = null,
     ): Notification {
         val cancelIntent = jobId?.let {
             Intent(this, DownloadService::class.java).apply {
@@ -474,10 +490,20 @@ class DownloadService : Service() {
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val detail = buildList {
+        val measured = activityLabel == null &&
+            (progress > 0 || (status == JobStatus.RUNNING && (totalBytes ?: 0) > 0))
+        val detail = activityLabel ?: buildList {
+            add(when {
+                status == JobStatus.FINALIZING && measured -> "Saving to your folder · $progress%"
+                status == JobStatus.FINALIZING -> "Saving to your folder…"
+                status == null -> "Preparing downloads…"
+                measured -> "Downloading $progress%"
+                speed != null -> "Downloading"
+                else -> "Starting download…"
+            })
             speed?.takeIf { it > 0 }?.let { add("${formatBytes(it)}/s") }
             eta?.takeIf { it >= 0 }?.let { add("${formatDuration(it)} left") }
-        }.joinToString(" · ").ifBlank { if (progress > 0) "$progress%" else "Starting…" }
+        }.joinToString(" · ")
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title)
@@ -487,9 +513,9 @@ class DownloadService : Service() {
             .setOngoing(true)
             .setCategory(Notification.CATEGORY_PROGRESS)
             .setProgress(
-                if (totalBytes == null) 0 else 100,
+                if (measured) 100 else 0,
                 progress.coerceIn(0, 100),
-                totalBytes == null,
+                !measured,
             )
             .apply {
                 if (cancelPendingIntent != null) {
@@ -671,6 +697,9 @@ private class StagingProgressSampler(
     @Volatile
     private var lastExtractorProgressAt = 0L
 
+    @Volatile
+    private var processing = false
+
     private var previousBytes = 0L
     private var previousAt = 0L
 
@@ -684,13 +713,15 @@ private class StagingProgressSampler(
     }
 
     fun observeExtractor(progress: TransferProgress) {
+        processing = progress.activityLabel != null
         progress.totalBytes?.let { knownTotalBytes = it }
-        floorPercent = maxOf(floorPercent, progress.percent)
+        floorPercent = if (floorPercent == 100) progress.percent else maxOf(floorPercent, progress.percent)
         lastExtractorProgressAt = SystemClock.elapsedRealtime()
     }
 
     private fun sample() {
         val now = SystemClock.elapsedRealtime()
+        if (processing || floorPercent == 100) return
         val extractorAt = lastExtractorProgressAt
         if (extractorAt > 0L && now - extractorAt < EXTRACTOR_SILENCE_MS) return
 
