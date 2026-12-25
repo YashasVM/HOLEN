@@ -205,12 +205,14 @@ class HolenStore private constructor(context: Context) :
                 put("status", status.name)
                 put("updated_at", System.currentTimeMillis())
                 if (errorMessage == null) putNull("error_message") else put("error_message", errorMessage)
+                if (status != JobStatus.RUNNING || resetProgress) {
+                    putNull("speed_bytes_per_second")
+                    putNull("eta_seconds")
+                }
                 if (resetProgress) {
                     put("progress", 0)
                     putNull("bytes_downloaded")
                     putNull("total_bytes")
-                    putNull("speed_bytes_per_second")
-                    putNull("eta_seconds")
                 }
             },
             "id = ? AND status = ?",
@@ -249,30 +251,35 @@ class HolenStore private constructor(context: Context) :
         ) == 1
     }
 
-    suspend fun updateProgress(id: String, progress: TransferProgress): Boolean {
+    suspend fun updateProgress(
+        id: String,
+        progress: TransferProgress,
+        expectedStatus: JobStatus = JobStatus.RUNNING,
+    ): Boolean {
+        require(expectedStatus == JobStatus.RUNNING || expectedStatus == JobStatus.FINALIZING)
         val updatedAt = System.currentTimeMillis()
         return write(refresh = false) {
-        update(
-            "jobs",
-            ContentValues().apply {
-                put("progress", progress.percent)
-                // Keep metadata's known estimate until yt-dlp replaces it with an
-                // exact value. A progress line which omits a field must not erase
-                // the information needed to render a live bar.
-                progress.bytesDownloaded?.let { put("bytes_downloaded", it) }
-                progress.totalBytes?.let { put("total_bytes", it) }
-                progress.speedBytesPerSecond?.let { put("speed_bytes_per_second", it) }
-                progress.etaSeconds?.let { put("eta_seconds", it) }
-                put("updated_at", updatedAt)
-            },
-            "id = ? AND status = ?",
-            arrayOf(id, JobStatus.RUNNING.name),
-        ) == 1
-        }.also { updated ->
+            val updated = update(
+                "jobs",
+                ContentValues().apply {
+                    put("progress", progress.percent)
+                    // Keep metadata's known estimate until yt-dlp replaces it with an
+                    // exact value. A progress line which omits a field must not erase
+                    // the information needed to render a live bar.
+                    progress.bytesDownloaded?.let { put("bytes_downloaded", it) }
+                    progress.totalBytes?.let { put("total_bytes", it) }
+                    progress.speedBytesPerSecond?.let { put("speed_bytes_per_second", it) }
+                    progress.etaSeconds?.let { put("eta_seconds", it) }
+                    put("updated_at", updatedAt)
+                },
+                "id = ? AND status = ?",
+                arrayOf(id, expectedStatus.name),
+            ) == 1
             if (updated) {
                 mutableJobs.value = mutableJobs.value.map { job ->
                     if (job.id == id) job.copy(
                         progress = progress.percent,
+                        activityLabel = progress.activityLabel,
                         bytesDownloaded = progress.bytesDownloaded ?: job.bytesDownloaded,
                         totalBytes = progress.totalBytes ?: job.totalBytes,
                         speedBytesPerSecond = progress.speedBytesPerSecond ?: job.speedBytesPerSecond,
@@ -281,6 +288,7 @@ class HolenStore private constructor(context: Context) :
                     ) else job
                 }
             }
+            updated
         }
     }
 
@@ -380,6 +388,12 @@ class HolenStore private constructor(context: Context) :
     }
 
     suspend fun refresh() = withContext(Dispatchers.IO) {
+        writeMutex.withLock { refreshLocked() }
+    }
+
+    private fun refreshLocked() {
+        // Retry and media processing labels only describe this live service run.
+        val labels = mutableJobs.value.filter { it.activityLabel != null }.associate { it.id to it.activityLabel }
         mutableJobs.value = readableDatabase.query(
             "jobs",
             COLUMNS,
@@ -387,11 +401,18 @@ class HolenStore private constructor(context: Context) :
             null,
             null,
             null,
-            "created_at DESC",
+            // Always show the current transfers before queued items and history.
+            "CASE status WHEN 'RUNNING' THEN 0 WHEN 'FINALIZING' THEN 0 " +
+                "WHEN 'QUEUED' THEN 1 ELSE 2 END, " +
+                "CASE WHEN status = 'QUEUED' THEN created_at END ASC, created_at DESC",
             "100",
         ).use { cursor ->
             buildList {
-                while (cursor.moveToNext()) add(cursor.toJob())
+                while (cursor.moveToNext()) {
+                    val job = cursor.toJob()
+                    val label = labels[job.id]?.takeIf { job.status == JobStatus.RUNNING }
+                    add(if (label != null) job.copy(activityLabel = label) else job)
+                }
             }
         }
     }
@@ -402,7 +423,7 @@ class HolenStore private constructor(context: Context) :
     ): T =
         withContext(Dispatchers.IO) {
             writeMutex.withLock {
-                writableDatabase.block().also { if (refresh) refresh() }
+                writableDatabase.block().also { if (refresh) refreshLocked() }
             }
         }
 

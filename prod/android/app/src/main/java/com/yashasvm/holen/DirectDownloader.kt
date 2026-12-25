@@ -47,7 +47,7 @@ class DirectDownloader private constructor(
         if (existing > 0 && resumeState == null) {
             // Legacy or incomplete state cannot be resumed safely because a changed remote
             // object could otherwise be appended to stale bytes.
-            part.delete()
+            clearResumeState(part)
             existing = 0
         }
 
@@ -59,72 +59,95 @@ class DirectDownloader private constructor(
         var attemptedResume = connection.request.header("Range") != null
         // A 416 + matching length does not prove the staged bytes are current or intact.
         // Restart instead of publishing the old .part without reading a response body.
-        if (shouldRestartAfterResume(
-                existing,
-                attemptedResume,
-                connection.code,
-                connection.header("Content-Range"),
-            )
-        ) {
-            if (connection.code == HttpURLConnection.HTTP_OK) {
-                // A failed If-Range condition, or a redirect to a different resource, returns
-                // the complete representation. Reuse it and restart locally.
-                part.delete()
-                existing = 0
-                resumeState = null
-            } else {
-                connection.close()
-                part.delete()
-                existing = 0
-                resumeState = null
-                connection = openResponse(job.sourceUrl, null, null)
-                attemptedResume = false
-            }
-        }
-
         try {
+            if (shouldRestartAfterResume(
+                    existing,
+                    attemptedResume,
+                    connection.code,
+                    connection.header("Content-Range"),
+                    connection.body?.contentLength(),
+                    resumeState?.validator,
+                    connection.header("ETag"),
+                    connection.header("Last-Modified"),
+                )
+            ) {
+                clearResumeState(part)
+                existing = 0
+                resumeState = null
+                // A full response can be reused when If-Range fails.
+                if (connection.code != HttpURLConnection.HTTP_OK) {
+                    connection.close()
+                    connection = openResponse(job.sourceUrl, null, null)
+                    attemptedResume = false
+                }
+            }
+
             val responseCode = connection.code
             if (!isAcceptedTransferResponse(attemptedResume, responseCode)) {
                 throw DirectHttpException(responseCode, connection.header("Retry-After"))
             }
             val total = totalLength(connection, existing)
             val disposition = connection.header("Content-Disposition")
+            val type = connection.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
+            if ((type == "text/html" || type == "application/xhtml+xml") &&
+                !SourceAnalyzer.isDirectFile(disposition, type)
+            ) {
+                throw IllegalStateException("The server returned a web page instead of the file. Try a fresh download link.")
+            }
             val suggested = fileNameFromDisposition(disposition)
-                ?: URI(job.sourceUrl).path.substringAfterLast('/').ifBlank { job.title }
+                ?: URI(connection.request.url.toString()).path.substringAfterLast('/').ifBlank { job.title }
             val fileName = completionFileName(suggested)
-            val mimeType = OutputStore.mimeTypeFor(fileName, connection.header("Content-Type")?.substringBefore(';'))
+            val mimeType = OutputStore.mimeTypeFor(fileName, type)
             var downloaded = existing
             var lastBytes = existing
             var lastWrite = SystemClock.elapsedRealtime()
 
-            val state = createResumeState(
-                connection.request.url.toString(),
-                connection.header("ETag"),
-                connection.header("Last-Modified"),
-                connection.header("Date"),
-            )
-            if (state != null) {
-                try {
-                    validatorFile.writeText(encodeResumeState(state))
-                } catch (error: IOException) {
-                    throw StorageException("Could not save download resume state.", error)
+            // A valid If-Range response may omit validators. Keep the original
+            // metadata intact across repeated interruptions.
+            if (resumeState == null) {
+                val state = createResumeState(
+                    connection.request.url.toString(),
+                    connection.header("ETag"),
+                    connection.header("Last-Modified"),
+                    connection.header("Date"),
+                )
+                if (state != null) {
+                    try {
+                        validatorFile.writeText(encodeResumeState(state))
+                    } catch (error: IOException) {
+                        throw StorageException("Could not save download resume state.", error)
+                    }
+                } else {
+                    clearResumeState(validatorFile)
                 }
-            } else {
-                clearResumeState(validatorFile)
             }
             requireNotNull(connection.body).byteStream().use { input ->
                 StorageFileOutput.open(part, existing > 0).use { output ->
                     val buffer = ByteArray(COPY_BUFFER_SIZE)
+                    // OkHttp often returns a single 8 KiB segment per read. Combine
+                    // segments into larger disk writes, flushing before reporting progress.
+                    var pending = 0
+                    val context = currentCoroutineContext()
                     while (true) {
-                        currentCoroutineContext().ensureActive()
+                        context.ensureActive()
                         if (cancelled.get() || isCancelled()) {
                             throw CancellationException("Download cancelled")
                         }
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        output.write(buffer, 0, read)
-                        downloaded += read
+                        val read = try {
+                            input.read(buffer, pending, buffer.size - pending)
+                        } catch (error: IOException) {
+                            if (pending > 0) output.write(buffer, 0, pending)
+                            throw error
+                        }
+                        if (read > 0) pending += read
                         val now = SystemClock.elapsedRealtime()
+                        if (read >= 0 && pending < buffer.size && now - lastWrite < 1_000) continue
+                        if (pending > 0) {
+                            output.write(buffer, 0, pending)
+                            downloaded += pending
+                            pending = 0
+                        }
+                        if (read < 0) break
                         if (now - lastWrite >= 1_000) {
                             val speed = ((downloaded - lastBytes) * 1_000L / (now - lastWrite))
                                 .coerceAtLeast(0)
@@ -182,7 +205,7 @@ class DirectDownloader private constructor(
                 // transfer and later Range requests; transparent gzip would make them differ.
                 .header("Accept-Encoding", "identity")
                 .apply {
-                    val target = endpoint.url.toString()
+                    val target = endpoint.url
                     if (rangeStart != null && resumeState != null && resumeTargetMatches(resumeState.resourceUrl, target)) {
                         header("Range", "bytes=$rangeStart-")
                         header("If-Range", resumeState.validator)
@@ -201,8 +224,7 @@ class DirectDownloader private constructor(
                 response.close()
                 throw IOException("Redirect response had no destination.")
             }
-            val next = URI(endpoint.url).resolve(location).toString()
-            response.close()
+            val next = response.use { URI(endpoint.url).resolve(location).toString() }
             // Resolve, validate, and pin every hop independently. Redirects are
             // attacker-controlled and must not inherit the previous host's trust.
             endpoint = resolvePublicHttpsEndpoint(next)
@@ -255,8 +277,25 @@ class DirectDownloader private constructor(
             attemptedResume: Boolean,
             responseCode: Int,
             contentRange: String?,
-        ): Boolean = existingBytes > 0 &&
-            !(attemptedResume && shouldAppend(existingBytes, responseCode, contentRange))
+            bodyLength: Long? = null,
+            validator: String? = null,
+            etag: String? = null,
+            lastModified: String? = null,
+        ): Boolean {
+            if (existingBytes <= 0) return false
+            // Leave error responses (including Retry-After) and staged bytes
+            // intact for the retry policy, except for an unsatisfiable range.
+            if (responseCode != HttpURLConnection.HTTP_PARTIAL) {
+                return responseCode == HttpURLConnection.HTTP_OK || responseCode == 416
+            }
+            if (!attemptedResume || !shouldAppend(existingBytes, responseCode, contentRange)) return true
+            val total = contentRange!!.substringAfterLast('/').trim().toLong()
+            if (bodyLength != null && bodyLength >= 0 && bodyLength != total - existingBytes) return true
+            val returned = if (validator?.startsWith('"') == true) etag else lastModified
+            return validator != null && returned != null && validator != returned.trim()
+        }
+
+        private val CONTENT_RANGE = Regex("""bytes\s+(\d+)-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
 
         fun shouldAppend(existingBytes: Long, responseCode: Int): Boolean =
             existingBytes > 0 && responseCode == HttpURLConnection.HTTP_PARTIAL
@@ -267,12 +306,11 @@ class DirectDownloader private constructor(
             contentRange: String?,
         ): Boolean {
             if (existingBytes <= 0 || responseCode != HttpURLConnection.HTTP_PARTIAL) return false
-            val start = Regex("""bytes\s+(\d+)-""", RegexOption.IGNORE_CASE)
-                .find(contentRange.orEmpty())
-                ?.groupValues
-                ?.get(1)
-                ?.toLongOrNull()
-            return start == existingBytes
+            val fields = CONTENT_RANGE.matchEntire(contentRange?.trim() ?: return false)?.groupValues
+                ?: return false
+            val end = fields[2].toLongOrNull() ?: return false
+            val total = fields[3].toLongOrNull() ?: return false
+            return fields[1].toLongOrNull() == existingBytes && end >= existingBytes && end == total - 1
         }
 
         internal fun selectResumeValidator(
@@ -347,7 +385,7 @@ class DirectDownloader private constructor(
             val rangeTotal = response.header("Content-Range")
                 ?.substringAfterLast('/', "")
                 ?.toLongOrNull()
-            if (rangeTotal != null) return rangeTotal
+            if (response.code == HttpURLConnection.HTTP_PARTIAL && rangeTotal != null) return rangeTotal
             val length = response.body?.contentLength()?.takeIf { it >= 0 } ?: return null
             return if (response.code == HttpURLConnection.HTTP_PARTIAL) existingBytes + length else length
         }

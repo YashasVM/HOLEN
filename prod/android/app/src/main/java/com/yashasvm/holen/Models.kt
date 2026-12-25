@@ -89,6 +89,7 @@ data class DownloadJob(
     val errorMessage: String?,
     val createdAt: Long,
     val updatedAt: Long,
+    val activityLabel: String? = null,
 )
 
 data class TransferProgress(
@@ -97,6 +98,7 @@ data class TransferProgress(
     val totalBytes: Long?,
     val speedBytesPerSecond: Long?,
     val etaSeconds: Long?,
+    val activityLabel: String? = null,
 )
 
 data class StagedDownload(
@@ -293,16 +295,19 @@ fun parseMachineTransferLine(line: String): TransferProgress? {
         ?: return null
     if (fields.size != 6) return null
 
-    val percent = fields[0].trim().removeSuffix("%").toFloatOrNull()
-        ?.toInt()?.coerceIn(0, 100)
-        ?: return null
     val downloaded = fields[1].progressLong()
-    val exactTotal = fields[2].progressLong()
-    val estimatedTotal = fields[3].progressLong()
+    val total = (fields[2].progressLong() ?: fields[3].progressLong())?.takeIf { it > 0 }
+    val percent = fields[0].trim().removeSuffix("%").toFloatOrNull()
+        ?.takeIf { it.isFinite() }?.toInt()?.coerceIn(0, 100)
+        ?: when {
+            downloaded == null -> return null
+            total == null -> 0
+            else -> (downloaded.toDouble() / total * 100).toInt().coerceIn(0, 100)
+        }
     return TransferProgress(
         percent = percent,
         bytesDownloaded = downloaded,
-        totalBytes = exactTotal ?: estimatedTotal,
+        totalBytes = total,
         speedBytesPerSecond = fields[4].progressLong(),
         etaSeconds = fields[5].progressLong(),
     )
@@ -310,7 +315,10 @@ fun parseMachineTransferLine(line: String): TransferProgress? {
 
 private fun String.progressLong(): Long? = trim()
     .takeUnless { it.isBlank() || it.equals("NA", ignoreCase = true) }
-    ?.toLongOrNull()
+    ?.let { value ->
+        value.toLongOrNull()?.takeIf { it >= 0 }
+            ?: value.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0 && it < Long.MAX_VALUE }?.toLong()
+    }
 
 /** The exact token emitted by [YtDlpEngine] via `--progress-template`. */
 const val PROGRESS_MARKER = "HOLEN_PROGRESS"
@@ -326,7 +334,23 @@ fun transferProgressFromCallback(
     wrapperEta: Long,
     previous: TransferProgress?,
 ): TransferProgress? {
+    val activity = when {
+        line.startsWith("[Merger]") -> "Merging audio and video…"
+        line.startsWith("[ExtractAudio]") -> "Preparing audio…"
+        line.startsWith("[Metadata]") -> "Adding metadata…"
+        line.startsWith("[VideoConvertor]") || line.startsWith("[VideoRemuxer]") -> "Preparing video…"
+        else -> null
+    }
+    if (activity != null) {
+        return TransferProgress(previous?.percent ?: 0, previous?.bytesDownloaded, previous?.totalBytes, null, null, activity)
+    }
     val parsed = parseTransferLine(line)
+    if (parsed == null && previous?.activityLabel != null) return previous
+    // yt-dlp can download video and audio separately. A fresh machine sample
+    // after a finished stream starts a new bar without inheriting its ETA.
+    if (previous?.percent == 100 && parsed != null && parsed.percent < 100 &&
+        line.trimStart().startsWith(PROGRESS_MARKER)
+    ) return parsed
     val wrapperValue = wrapperPercent
         .takeIf { it.isFinite() && it in 0f..100f }
         ?.toInt()
@@ -357,13 +381,14 @@ fun mergeTransferProgress(
     previous: TransferProgress?,
     candidate: TransferProgress,
 ): TransferProgress {
-    if (previous == null) return candidate
+    if (previous == null || (previous.percent == 100 && candidate.percent < 100)) return candidate
     return TransferProgress(
         percent = maxOf(previous.percent, candidate.percent).coerceIn(0, 100),
         bytesDownloaded = candidate.bytesDownloaded ?: previous.bytesDownloaded,
         totalBytes = candidate.totalBytes ?: previous.totalBytes,
         speedBytesPerSecond = candidate.speedBytesPerSecond ?: previous.speedBytesPerSecond,
         etaSeconds = candidate.etaSeconds ?: previous.etaSeconds,
+        activityLabel = candidate.activityLabel,
     )
 }
 

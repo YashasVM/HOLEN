@@ -106,4 +106,11 @@ class DirectDownloadRetryPolicyTest {
         assertEquals(1_000L, DirectDownloadRetryPolicy.backoffMillis(error, 0))
         assertEquals(2_000L, DirectDownloadRetryPolicy.backoffMillis(error, 1))
     }
+
+    @Test
+    fun truncatedFixedLengthBodyUsesNormalRetryBudget() {
+        val error = ProtocolException("unexpected end of stream")
+        assertTrue(DirectDownloadRetryPolicy.shouldRetry(error, 0))
+        assertFalse(DirectDownloadRetryPolicy.shouldRetry(error, 2))
+    }
 }

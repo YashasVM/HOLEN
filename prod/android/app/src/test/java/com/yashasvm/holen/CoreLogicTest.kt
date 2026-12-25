@@ -85,6 +85,8 @@ class CoreLogicTest {
         assertTrue(SourceAnalyzer.isDirectFile(null, "application/x-gzip"))
         assertTrue(SourceAnalyzer.isDirectFile(null, "application/x-zip-compressed"))
         assertTrue(SourceAnalyzer.isDirectFile(null, "video/mp4"))
+        assertFalse(SourceAnalyzer.isDirectFile(null, "audio/x-mpegurl"))
+        assertFalse(SourceAnalyzer.isDirectFile(null, "audio/mpegurl; charset=UTF-8"))
         assertFalse(SourceAnalyzer.isDirectFile(null, "text/html; charset=utf-8"))
         assertFalse(SourceAnalyzer.isDirectFile(null, "application/xhtml+xml"))
         assertFalse(SourceAnalyzer.isDirectFile(null, "application/json"))
@@ -243,6 +245,35 @@ class CoreLogicTest {
         assertEquals(10_485_760L, result.totalBytes)
         assertEquals(2_621_440L, result.speedBytesPerSecond)
         assertEquals(3L, result.etaSeconds)
+    }
+
+    @Test
+    fun machineProgressKeepsFractionalSpeedAndUnknownLength() {
+        val stream = parseMachineTransferLine("HOLEN_PROGRESS NA|4096|NA|NA|2048.75|NA")
+        assertEquals(TransferProgress(0, 4096, null, 2048, null), stream)
+        val estimated = parseMachineTransferLine("HOLEN_PROGRESS NA|4096|NA|8192|1.2e3|3")
+        assertEquals(TransferProgress(50, 4096, 8192, 1200, 3), estimated)
+        assertNull(parseMachineTransferLine("HOLEN_PROGRESS NA|NA|NA|NA|NA|NA"))
+    }
+
+    @Test
+    fun secondMediaStreamDoesNotStayAtOneHundredPercent() {
+        val video = TransferProgress(100, 4096, 4096, 1024, 0)
+        val audio = transferProgressFromCallback(
+            "HOLEN_PROGRESS 25%|128|512|NA|64|6", 100f, 0, video,
+        )!!
+        assertEquals(TransferProgress(25, 128, 512, 64, 6), mergeTransferProgress(video, audio))
+    }
+
+    @Test
+    fun mediaProcessingReplacesStaleSpeedAndEta() {
+        val done = TransferProgress(100, 500, 500, 100, 0)
+        val merging = transferProgressFromCallback("[Merger] Merging formats", 100f, 0, done)!!
+        assertEquals("Merging audio and video…", merging.activityLabel)
+        assertNull(merging.speedBytesPerSecond)
+        assertNull(merging.etaSeconds)
+        assertEquals(merging, transferProgressFromCallback("[info] output", -1f, -1, merging))
+        assertNull(mergeTransferProgress(merging, done).activityLabel)
     }
 
     @Test

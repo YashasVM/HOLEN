@@ -50,7 +50,8 @@ class SourceAnalyzer(private val engine: YtDlpEngine) {
                     ?: URI(probe.finalUrl).path.substringAfterLast('/').ifBlank { "download" },
             )
             SourceAnalysis.DirectFile(
-                sourceUrl = probe.finalUrl,
+                // Resolve redirects again when the queue runs. CDN targets can expire.
+                sourceUrl = url,
                 title = name,
                 fileName = name,
                 mimeType = probe.mimeType,
@@ -171,10 +172,11 @@ class SourceAnalyzer(private val engine: YtDlpEngine) {
                     status = status,
                     mimeType = response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase(),
                     contentDisposition = response.header("Content-Disposition"),
-                    contentLength = response.header("Content-Range")
-                        ?.substringAfterLast('/', "")
-                        ?.toLongOrNull()
-                        ?: response.body?.contentLength()?.takeIf { it >= 0 },
+                    contentLength = if (status == 206) {
+                        response.header("Content-Range")?.substringAfterLast('/', "")?.toLongOrNull()
+                    } else {
+                        response.header("Content-Length")?.toLongOrNull()?.takeIf { it >= 0 }
+                    },
                 ).also { response.close() }
             }
             if (redirect == MAX_REDIRECTS) {
@@ -185,8 +187,7 @@ class SourceAnalyzer(private val engine: YtDlpEngine) {
                 response.close()
                 throw IOException("Redirect response had no destination.")
             }
-            val next = URI(endpoint.url).resolve(location).toString()
-            response.close()
+            val next = response.use { URI(endpoint.url).resolve(location).toString() }
             endpoint = resolvePublicHttpsEndpoint(next)
         }
         error("Unreachable")
@@ -251,6 +252,8 @@ class SourceAnalyzer(private val engine: YtDlpEngine) {
         fun isDirectFile(contentDisposition: String?, mimeType: String?): Boolean {
             if (contentDisposition?.contains("attachment", ignoreCase = true) == true) return true
             val type = mimeType?.substringBefore(';')?.trim()?.lowercase() ?: return false
+            // HLS manifests need the media engine to fetch and join their segments.
+            if (type == "audio/mpegurl" || type == "audio/x-mpegurl") return false
             return type.startsWith("audio/") ||
                 type.startsWith("video/") ||
                 type.startsWith("image/") ||

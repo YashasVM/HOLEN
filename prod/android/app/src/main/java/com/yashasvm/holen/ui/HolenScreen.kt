@@ -95,6 +95,7 @@ import com.yashasvm.holen.DownloadJob
 import com.yashasvm.holen.AppUpdateState
 import com.yashasvm.holen.JobStatus
 import com.yashasvm.holen.MainViewModel
+import com.yashasvm.holen.SourceKind
 import com.yashasvm.holen.SourceAnalysis
 import com.yashasvm.holen.YtDlpEngine
 import com.yashasvm.holen.shouldOfferCookieIsolationRetry
@@ -463,8 +464,10 @@ private fun DownloadHome(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             HolenButton(
-                                if (preview.entries.all { it.id in selectedEntries }) {
+                                if (selectedEntries.isNotEmpty()) {
                                     "Deselect all"
+                                } else if (preview.entries.size > YtDlpEngine.PLAYLIST_QUEUE_LIMIT) {
+                                    "Select first ${YtDlpEngine.PLAYLIST_QUEUE_LIMIT}"
                                 } else {
                                     "Select all"
                                 },
@@ -584,7 +587,10 @@ private fun DownloadHome(
                     errorMessage = job.errorMessage,
                     cookiesConfigured = cookiesConfigured,
                 )
-                MotionEntrance(reducedMotion, "job-${job.id}", Modifier.animateItem()) {
+                Box(
+                    (if (reducedMotion) Modifier else Modifier.animateItem())
+                        .semantics { testTag = "job-${job.id}" },
+                ) {
                     JobCard(
                         job = job,
                         reducedMotion = reducedMotion,
@@ -807,11 +813,6 @@ private fun JobCard(
     onShare: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val animatedProgress by animateFloatAsState(
-        job.progress.toFloat(),
-        tween(if (reducedMotion) 0 else 220),
-        label = "Job progress",
-    )
     BauhausCard(
         background = HolenSurface,
         borderColor = HolenInk,
@@ -845,51 +846,29 @@ private fun JobCard(
                 }
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    AnimatedContent(
-                        targetState = job.status,
-                        transitionSpec = {
-                            fadeIn(tween(if (reducedMotion) 0 else 140)) togetherWith
-                                fadeOut(tween(if (reducedMotion) 0 else 100))
-                        },
-                        label = "Job status",
-                    ) { status ->
-                        StatusBadge(status)
+                StatusBadge(job)
+                Text(
+                    job.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (job.status !in ACTIVE_STATUSES) {
+                    val detail = jobDetail(job)
+                    if (detail.isNotBlank()) {
+                        Text(
+                            detail,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (job.status == JobStatus.FAILED) HolenRed else HolenMuted,
+                            maxLines = if (job.status == JobStatus.FAILED) Int.MAX_VALUE else 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
-                    Text(
-                        job.title,
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                if (job.status in ACTIVE_STATUSES) {
-                    LinearProgressIndicator(
-                        progress = { animatedProgress / 100f },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(10.dp)
-                            .border(2.dp, HolenInk)
-                            .semantics { contentDescription = "${job.progress}% downloaded" },
-                        color = HolenRed,
-                        trackColor = HolenSurfaceTwo,
-                    )
-                }
-                val detail = jobDetail(job)
-                if (detail.isNotBlank()) {
-                    Text(
-                        detail,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (job.status == JobStatus.FAILED) HolenRed else HolenMuted,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
                 }
             }
+        }
+        if (job.status in ACTIVE_STATUSES) {
+            TransferStatus(job, reducedMotion)
         }
 
         when (job.status) {
@@ -925,7 +904,49 @@ private fun JobCard(
 }
 
 @Composable
-private fun StatusBadge(status: JobStatus) {
+private fun TransferStatus(job: DownloadJob, reducedMotion: Boolean) {
+    val percent = job.progress.coerceIn(0, 100)
+    val measured = when (job.status) {
+        JobStatus.RUNNING -> job.activityLabel == null && (percent > 0 || (job.totalBytes ?: 0L) > 0L)
+        JobStatus.FINALIZING -> percent > 0
+        else -> false
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            jobDetail(job),
+            modifier = Modifier.weight(1f),
+            style = MaterialTheme.typography.bodySmall,
+            color = HolenInk,
+        )
+        if (measured) {
+            Text("$percent%", style = MaterialTheme.typography.titleMedium)
+        }
+    }
+    val bar = Modifier.fillMaxWidth().height(10.dp).border(2.dp, HolenInk)
+    if (measured) {
+        val fraction by animateFloatAsState(
+            targetValue = percent / 100f,
+            animationSpec = tween(if (reducedMotion) 0 else 180, easing = androidx.compose.animation.core.LinearEasing),
+            label = "Download progress",
+        )
+        LinearProgressIndicator(
+            progress = { fraction },
+            modifier = bar,
+            color = HolenRed,
+            trackColor = HolenSurfaceTwo,
+        )
+    } else if (!reducedMotion && job.status != JobStatus.QUEUED) {
+        LinearProgressIndicator(modifier = bar, color = HolenBlue, trackColor = HolenSurfaceTwo)
+    }
+}
+
+@Composable
+private fun StatusBadge(job: DownloadJob) {
+    val status = job.status
     val background = when (status) {
         JobStatus.COMPLETED -> HolenGreen
         JobStatus.FAILED -> HolenRed
@@ -939,7 +960,13 @@ private fun StatusBadge(status: JobStatus) {
         HolenInk
     }
     Text(
-        status.name,
+        when {
+            status == JobStatus.FINALIZING -> "SAVING"
+            status != JobStatus.RUNNING -> status.name
+            job.activityLabel == null -> "DOWNLOADING"
+            job.sourceKind == SourceKind.DIRECT_FILE -> "RETRYING"
+            else -> "PROCESSING"
+        },
         modifier = Modifier
             .background(background)
             .border(2.dp, HolenInk)
@@ -1440,13 +1467,19 @@ private val MEDIA_FORMATS = listOf(
 )
 
 private fun jobDetail(job: DownloadJob): String = when (job.status) {
-    JobStatus.QUEUED -> "Waiting in FIFO queue"
-    JobStatus.RUNNING -> listOfNotNull(
-        "${job.progress}%",
+    JobStatus.QUEUED -> "Waiting for a download slot"
+    JobStatus.RUNNING -> job.activityLabel ?: listOfNotNull(
+        job.bytesDownloaded?.let { downloaded ->
+            val total = job.totalBytes?.takeIf { it > 0 }
+            if (total == null) "${formatBytes(downloaded)} downloaded"
+            else "${formatBytes(downloaded)} of ${formatBytes(total)}"
+        },
         job.speedBytesPerSecond?.let { "${formatBytes(it)}/s" },
         job.etaSeconds?.let { "${formatDuration(it)} left" },
-    ).joinToString(" · ")
-    JobStatus.FINALIZING -> "Finalizing and copying to your folder"
+    ).joinToString(" · ").ifBlank {
+        if (job.progress > 0) "Downloading" else "Starting download…"
+    }
+    JobStatus.FINALIZING -> "Saving to your folder…"
     JobStatus.COMPLETED -> listOfNotNull(job.fileName, job.totalBytes?.let(::formatBytes))
         .joinToString(" · ")
     JobStatus.FAILED -> job.errorMessage ?: "Download failed"

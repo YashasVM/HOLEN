@@ -55,6 +55,7 @@ class OutputStore(private val context: Context) {
     suspend fun publish(
         jobId: String,
         staged: StagedDownload,
+        onCopy: suspend (TransferProgress) -> Unit = {},
         isCancelled: () -> Boolean = { false },
     ): PublishedFile = withContext(Dispatchers.IO) {
         val tree = treeUri ?: throw StorageException("Download folder permission is missing.")
@@ -108,6 +109,8 @@ class OutputStore(private val context: Context) {
                 resolver.openOutputStream(created, "w")?.use { output ->
                     FileInputStream(staged.file).use { input ->
                         val buffer = ByteArray(COPY_BUFFER_SIZE)
+                        val size = staged.file.length().coerceAtLeast(1)
+                        var nextUpdate = android.os.SystemClock.elapsedRealtime() + 300
                         var count = 0L
                         while (true) {
                             coroutineContext.ensureActive()
@@ -118,6 +121,12 @@ class OutputStore(private val context: Context) {
                             if (read < 0) break
                             output.write(buffer, 0, read)
                             count += read
+                            val now = android.os.SystemClock.elapsedRealtime()
+                            if (now >= nextUpdate) {
+                                val percent = (count.toDouble() / size * 100).toInt().coerceIn(0, 99)
+                                onCopy(TransferProgress(percent, count, size, null, null))
+                                nextUpdate = now + 300
+                            }
                         }
                         output.flush()
                         count
@@ -282,7 +291,7 @@ class OutputStore(private val context: Context) {
 
     private fun pendingPublications(): Map<String, PendingPublication> = synchronized(journalLock) {
         val root = runCatching {
-            JSONObject(preferences.getString(PREF_PENDING_PUBLICATIONS, "{}"))
+            JSONObject(preferences.getString(PREF_PENDING_PUBLICATIONS, null) ?: "{}")
         }.getOrElse { JSONObject() }
         buildMap {
             root.keys().forEach { jobId ->
@@ -310,7 +319,7 @@ class OutputStore(private val context: Context) {
 
     private fun savePending(pending: PendingPublication) = synchronized(journalLock) {
         val root = runCatching {
-            JSONObject(preferences.getString(PREF_PENDING_PUBLICATIONS, "{}"))
+            JSONObject(preferences.getString(PREF_PENDING_PUBLICATIONS, null) ?: "{}")
         }.getOrElse { JSONObject() }
         root.put(
             pending.jobId,
@@ -329,7 +338,7 @@ class OutputStore(private val context: Context) {
 
     private fun clearPending(jobId: String) = synchronized(journalLock) {
         val root = runCatching {
-            JSONObject(preferences.getString(PREF_PENDING_PUBLICATIONS, "{}"))
+            JSONObject(preferences.getString(PREF_PENDING_PUBLICATIONS, null) ?: "{}")
         }.getOrElse { JSONObject() }
         if (root.has(jobId)) {
             root.remove(jobId)

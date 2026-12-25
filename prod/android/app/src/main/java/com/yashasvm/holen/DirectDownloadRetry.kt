@@ -30,8 +30,20 @@ internal suspend fun DirectDownloader.downloadWithRetry(
             if (isCancelled() || !DirectDownloadRetryPolicy.shouldRetry(error, retriesUsed)) {
                 throw error
             }
-            delay(DirectDownloadRetryPolicy.backoffMillis(error, retriesUsed))
+            var remaining = DirectDownloadRetryPolicy.backoffMillis(error, retriesUsed)
+            var shownSeconds = 0L
+            while (remaining > 0 && !isCancelled()) {
+                val seconds = (remaining + 999) / 1000
+                if (seconds != shownSeconds) {
+                    onProgress(TransferProgress(0, null, null, null, null, "Retrying in ${seconds}s…"))
+                    shownSeconds = seconds
+                }
+                val step = minOf(remaining, 200L)
+                delay(step)
+                remaining -= step
+            }
             if (isCancelled()) throw CancellationException("Download cancelled")
+            onProgress(TransferProgress(0, null, null, null, null, "Reconnecting…"))
             retriesUsed++
         }
     }
@@ -50,7 +62,9 @@ internal object DirectDownloadRetryPolicy {
         nowMillis: Long = System.currentTimeMillis(),
     ): Boolean {
         if (retriesUsed >= MAX_RETRIES || error !is IOException) return false
-        if (error is StorageException || error is SSLException || error is ProtocolException) return false
+        if (error is StorageException || error is SSLException) return false
+        // OkHttp reports an interrupted fixed-length body as a protocol error.
+        if (error is ProtocolException) return error.message == "unexpected end of stream"
 
         val message = error.message.orEmpty()
         if (
@@ -73,6 +87,7 @@ internal object DirectDownloadRetryPolicy {
             }
         }
 
+        if (error is DirectHttpException) return error.statusCode in RETRYABLE_HTTP_CODES
         val status = message
             .takeIf { it.startsWith("Network response ", ignoreCase = true) }
             ?.substringAfter("Network response ")

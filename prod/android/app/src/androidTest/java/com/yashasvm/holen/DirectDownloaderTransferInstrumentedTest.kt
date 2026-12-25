@@ -118,6 +118,26 @@ class DirectDownloaderTransferInstrumentedTest {
         }
     }
 
+    @Test
+    fun transientFailureLeavesResumableDataAndClosesResponse() = runBlocking {
+        withStaging { directory ->
+            seed(directory, "first")
+            val body = TrackedBody("")
+            val downloader = DirectDownloader.forResponseTest { _, offset, _ ->
+                response(503, body, offset)
+            }
+            try {
+                downloader.download(job(), directory) { }
+                fail("Expected a transient HTTP error")
+            } catch (error: DirectHttpException) {
+                assertEquals(503, error.statusCode)
+            }
+            assertTrue(body.closed)
+            assertEquals("first", File(directory, "download.part").readText())
+            assertTrue(File(directory, "download.resume").isFile)
+        }
+    }
+
     private suspend fun withStaging(block: suspend (File) -> Unit) {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val directory = File(context.cacheDir, "direct-transfer-${UUID.randomUUID()}")
